@@ -84,12 +84,16 @@ async def send_home(send):
     if RESERVATIONS_ENABLED:
         choices.append(("✋ Хочу написать", "reserve"))
     await send(
-        "Привет! Здесь можно сохранить конспект встречи с партнёром или обсуждения команды.\n\n"
-        "📂 Все встречи — открой архив и скачай исходный конспект.\n"
-        "🔎 Найти встречу — ищи по теме или словам из конспекта.\n"
-        "🤝 Партнёры и заметки — смотри историю общения и добавляй заметки.\n"
-        "📎 Материалы команды — скачивай общие документы о команде и проекте.\n\n"
-        "К встрече можно добавить следующий шаг и срок. Бот напомнит о нём в день срока.",
+        "Привет! Это CRM команды. Вот как начать:\n\n"
+        "1. Открой «📎 Материалы команды», чтобы скачать презентацию и документ о работе с партнёрами.\n"
+        "2. После встречи нажми «📝 Встреча с партнёром». Выбери партнёра и дату, "
+        "пришли конспект файлом или текстом и подтверди сохранение. Для внутреннего созвона выбери «💬 Обсуждение команды».\n"
+        "3. Если есть договорённость, укажи следующий шаг и срок. Бот напомнит о нём в день срока. "
+        "При необходимости включи конфиденциальность перед сохранением.\n\n"
+        "📂 Все встречи — архив и оригиналы конспектов.\n"
+        "🔎 Найти встречу — поиск по теме или словам из конспекта.\n"
+        "🤝 Партнёры и заметки — история общения и заметки о партнёре.\n"
+        "👤 Мой профиль — твоя роль и направление.",
         reply_markup=keyboard(*choices),
     )
 
@@ -236,7 +240,11 @@ async def decide_registration(query, pool, bot: Bot):
 
 
 async def send_onboarding(bot, pool, user_id):
-    materials = await pool.fetch("SELECT filename, content FROM team_materials WHERE onboarding ORDER BY id")
+    materials = await pool.fetch("""
+        SELECT visible.filename, original.content
+        FROM visible_team_materials AS visible JOIN team_materials AS original USING (id)
+        WHERE visible.onboarding ORDER BY visible.id
+    """)
     with suppress(TelegramAPIError):
         text = "Твоя заявка одобрена. Доступ к CRM открыт."
         if materials:
@@ -335,7 +343,7 @@ async def list_materials(query, state: FSMContext, pool):
         await state.clear()
     page = int(query.data.split(":")[1])
     rows = await pool.fetch("""
-        SELECT id, filename FROM team_materials ORDER BY id DESC LIMIT 11 OFFSET $1
+        SELECT id, filename FROM visible_team_materials ORDER BY id DESC LIMIT 11 OFFSET $1
     """, page * 10)
     choices = [(f"📄 {row['filename'][:50]}", f"material:{row['id']}") for row in rows[:10]]
     if page:
