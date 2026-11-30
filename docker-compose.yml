@@ -27,6 +27,23 @@ services:
         condition: service_started
     volumes:
       - ./legacy:/legacy:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "from pathlib import Path; assert Path('/tmp/crm-ready').exists()"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+  backup:
+    image: postgres:16
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    depends_on:
+      bot:
+        condition: service_healthy
+    volumes:
+      - ./backups:/backups
+      - ./worker/backup.sh:/backup.sh:ro
+    entrypoint: ["/bin/sh", "/backup.sh"]
+    restart: unless-stopped
 volumes:
   postgres:
   redis:

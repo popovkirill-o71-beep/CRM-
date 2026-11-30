@@ -1,0 +1,5 @@
+.env
+.env.*
+backups/
+legacy/
+**/__pycache__/

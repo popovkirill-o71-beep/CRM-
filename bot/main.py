@@ -3,6 +3,7 @@ import datetime as dt
 import io
 import os
 from contextlib import suppress
+from pathlib import Path
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
 
@@ -40,6 +41,14 @@ class Flow(StatesGroup):
     search = State()
 
 
+class Registration(StatesGroup):
+    name = State()
+    stream = State()
+    role = State()
+
+
+ROLE_NAMES = {"admin": "Администратор", "lead": "Тимлид", "member": "Участник"}
+
 def keyboard(*choices):
     buttons = [InlineKeyboardButton(text=label, callback_data=value) for label, value in choices]
     rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
@@ -58,6 +67,7 @@ async def home(message):
         ("🔎 Найти встречу", "search"),
         ("💬 Обсуждение команды", "team"),
         ("📂 Все встречи", "archive:0"),
+        ("👤 Мой профиль", "profile"),
     ]
     if RESERVATIONS_ENABLED:
         choices.append(("✋ Хочу написать", "reserve"))
@@ -66,9 +76,149 @@ async def home(message):
 
 @router.message(CommandStart())
 async def start(message, state: FSMContext, pool):
+    if message.chat.type != "private":
+        return
+    await state.clear()
     if await authorized(message, pool):
-        await state.clear()
         await home(message)
+        return
+    status = await pool.fetchval("SELECT status FROM access_requests WHERE telegram_id=$1", message.from_user.id)
+    if status == "pending":
+        await message.answer("Твоя заявка ожидает решения администратора.")
+    elif status == "approved":
+        await message.answer("Доступ отключён. Обратись к администратору.")
+    else:
+        hint = "Предыдущая заявка отклонена. Можно подать новую." if status == "rejected" else "Для доступа к CRM подай заявку."
+        await message.answer(hint, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="📝 Подать заявку", callback_data="apply")
+        ]]))
+
+
+@router.callback_query(F.data == "apply")
+async def apply_for_access(query, state: FSMContext, pool):
+    await query.answer()
+    if not query.message or query.message.chat.type != "private" or await authorized(query, pool):
+        return
+    status = await pool.fetchval("SELECT status FROM access_requests WHERE telegram_id=$1", query.from_user.id)
+    if status in {"pending", "approved"}:
+        await query.message.answer("Заявка уже подана. По вопросам доступа обратись к администратору.")
+        return
+    await state.clear()
+    await state.set_state(Registration.name)
+    await query.message.answer("Шаг 1 из 3. Введи имя и фамилию.")
+
+
+@router.message(Registration.name, F.text)
+async def registration_name(message, state: FSMContext):
+    name = message.text.strip()
+    if not 2 <= len(name) <= 120:
+        await message.answer("Введи имя и фамилию длиной от 2 до 120 символов.")
+        return
+    await state.update_data(display_name=name)
+    await state.set_state(Registration.stream)
+    await message.answer("Шаг 2 из 3. Выбери направление.", reply_markup=InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text=stream, callback_data=f"regstream:{i}")]
+                         for i, stream in enumerate(STREAMS)]))
+
+
+@router.callback_query(StateFilter(Registration.stream), F.data.regexp(r"^regstream:[0-3]$"))
+async def registration_stream(query, state: FSMContext):
+    await query.answer()
+    await state.update_data(stream=STREAMS[int(query.data[-1])])
+    await state.set_state(Registration.role)
+    await query.message.answer("Шаг 3 из 3. Выбери свою роль в команде.", reply_markup=InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text=ROLE_NAMES[role], callback_data=f"regrole:{role}")
+                          for role in ("member", "lead")]]))
+
+
+def request_actions(user_id):
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Одобрить", callback_data=f"regapprove:{user_id}"),
+        InlineKeyboardButton(text="Отклонить", callback_data=f"regreject:{user_id}"),
+    ]])
+
+
+@router.callback_query(StateFilter(Registration.role), F.data.regexp(r"^regrole:(member|lead)$"))
+async def submit_registration(query, state: FSMContext, pool, bot: Bot, admin):
+    await query.answer()
+    user_id = query.from_user.id
+    role = query.data.split(":")[1]
+    data = await state.get_data()
+    saved = await pool.fetchval("""
+        INSERT INTO access_requests(telegram_id,display_name,requested_role,stream)
+        VALUES ($1,$2,$3,$4)
+        ON CONFLICT(telegram_id) DO UPDATE SET
+            display_name=EXCLUDED.display_name, requested_role=EXCLUDED.requested_role,
+            stream=EXCLUDED.stream, status='pending'
+        WHERE access_requests.status='rejected'
+        RETURNING telegram_id
+    """, user_id, data["display_name"], role, data["stream"])
+    await state.clear()
+    if saved is None:
+        await query.message.answer("Заявка уже подана.")
+        return
+    try:
+        await bot.send_message(admin, f"Заявка в CRM\n{data['display_name']} · {ROLE_NAMES[role]}\n{data['stream']}",
+                               reply_markup=request_actions(user_id))
+    except TelegramAPIError:
+        await query.message.answer("Заявка сохранена. Администратор увидит её в разделе «Заявки на доступ».")
+        return
+    await query.message.answer("Заявка отправлена. Доступ откроется после одобрения.")
+
+
+@router.callback_query(F.data == "access_requests")
+async def pending_requests(query, pool):
+    await query.answer()
+    if await authorized(query, pool) != "admin":
+        return
+    rows = await pool.fetch("SELECT * FROM access_requests WHERE status='pending' ORDER BY telegram_id LIMIT 30")
+    if not rows:
+        await query.message.answer("Новых заявок нет.", reply_markup=keyboard())
+    for row in rows:
+        await query.message.answer(f"{row['display_name']} · {ROLE_NAMES[row['requested_role']]}\n{row['stream']}",
+                                   reply_markup=request_actions(row["telegram_id"]))
+
+
+@router.callback_query(F.data.regexp(r"^reg(approve|reject):[0-9]{1,18}$"))
+async def decide_registration(query, pool, bot: Bot):
+    if await authorized(query, pool) != "admin":
+        await query.answer("Доступно администратору.", show_alert=True)
+        return
+    action, raw_id = query.data.split(":")
+    user_id = int(raw_id)
+    approved = action == "regapprove"
+    async with pool.acquire() as conn, conn.transaction():
+        row = await conn.fetchrow("""
+            UPDATE access_requests SET status=$2 WHERE telegram_id=$1 AND status='pending' RETURNING *
+        """, user_id, "approved" if approved else "rejected")
+        if row and approved:
+            await conn.execute("""
+                INSERT INTO employees(telegram_id,display_name,role,stream) VALUES($1,$2,$3,$4)
+                ON CONFLICT(telegram_id) DO UPDATE SET display_name=EXCLUDED.display_name,
+                    role=EXCLUDED.role, stream=EXCLUDED.stream, active=TRUE
+                WHERE employees.role <> 'admin'
+            """, user_id, row["display_name"], row["requested_role"], row["stream"])
+    await query.answer()
+    if row is None:
+        await query.message.edit_text("Заявка уже обработана.")
+        return
+    decision = "одобрена" if approved else "отклонена"
+    await query.message.edit_text(f"Заявка {decision}. {row['display_name']} · {ROLE_NAMES[row['requested_role']]}")
+    with suppress(TelegramAPIError):
+        await bot.send_message(user_id, f"Твоя заявка {decision}." + (" Нажми /start, чтобы открыть CRM." if approved else ""))
+
+
+@router.callback_query(F.data == "profile")
+async def profile(query, pool):
+    await query.answer()
+    role = await authorized(query, pool)
+    if not role:
+        return
+    row = await pool.fetchrow("SELECT display_name,stream FROM employees WHERE telegram_id=$1", query.from_user.id)
+    choices = (("📋 Заявки на доступ", "access_requests"),) if role == "admin" else ()
+    name = row["display_name"] or query.from_user.full_name
+    await query.message.answer(f"{name}\nРоль: {ROLE_NAMES[role]}\nНаправление: {row['stream'] or '—'}\nСтатус: доступ открыт",
+                               reply_markup=keyboard(*choices))
 
 
 @router.callback_query(F.data == "home")
@@ -584,6 +734,8 @@ async def delete_meeting(query, pool):
 
 
 async def main():
+    ready = Path("/tmp/crm-ready")
+    ready.unlink(missing_ok=True)
     admin = int(os.environ["ADMIN_TELEGRAM_ID"])
     pool = await open_database(admin)
     storage = RedisStorage.from_url(os.environ["REDIS_URL"])
@@ -593,6 +745,7 @@ async def main():
         if legacy := os.getenv("LEGACY_DB"):
             print(f"Перенесено встреч: {await import_legacy(pool, legacy)}", flush=True)
         async with Bot(os.environ["BOT_TOKEN"]) as bot:
+            ready.touch()
             task = asyncio.create_task(reminders(bot, pool))
             try:
                 await dispatcher.start_polling(bot, pool=pool, admin=admin, close_bot_session=False,
@@ -602,6 +755,7 @@ async def main():
                 with suppress(asyncio.CancelledError):
                     await task
     finally:
+        ready.unlink(missing_ok=True)
         await pool.close()
 
 
