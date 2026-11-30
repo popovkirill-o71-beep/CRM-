@@ -108,7 +108,11 @@ async def start(message, state: FSMContext, pool):
     elif status == "approved":
         await message.answer("Доступ отключён. Обратись к администратору.")
     else:
-        hint = "Предыдущая заявка отклонена. Можно подать новую." if status == "rejected" else "Для доступа к CRM подай заявку."
+        hints = {
+            "rejected": "Предыдущая заявка отклонена. Можно подать новую.",
+            "revoked": "Доступ отозван. Чтобы вернуться в CRM, подай новую заявку.",
+        }
+        hint = hints.get(status, "Для доступа к CRM подай заявку.")
         await message.answer(hint, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="📝 Подать заявку", callback_data="apply")
         ]]))
@@ -170,7 +174,7 @@ async def submit_registration(query, state: FSMContext, pool, bot: Bot, admin):
         ON CONFLICT(telegram_id) DO UPDATE SET
             display_name=EXCLUDED.display_name, requested_role=EXCLUDED.requested_role,
             stream=EXCLUDED.stream, status='pending'
-        WHERE access_requests.status='rejected'
+        WHERE access_requests.status IN ('rejected', 'revoked')
         RETURNING telegram_id
     """, user_id, data["display_name"], role, data["stream"])
     await state.clear()
@@ -252,10 +256,73 @@ async def profile(query, pool):
     if not role:
         return
     row = await pool.fetchrow("SELECT display_name,stream FROM employees WHERE telegram_id=$1", query.from_user.id)
-    choices = (("📋 Заявки на доступ", "access_requests"),) if role == "admin" else ()
+    choices = (("📋 Заявки на доступ", "access_requests"),
+               ("👥 Сотрудники", "employees:0")) if role == "admin" else ()
     name = row["display_name"] or query.from_user.full_name
     await query.message.answer(f"{name}\nРоль: {ROLE_NAMES[role]}\nНаправление: {row['stream'] or '—'}\nСтатус: доступ открыт",
                                reply_markup=keyboard(*choices))
+
+
+@router.callback_query(F.data.regexp(r"^employees:[0-9]{1,9}$"))
+async def list_employees(query, pool):
+    await query.answer()
+    if await authorized(query, pool) != "admin":
+        return
+    page = int(query.data.split(":")[1])
+    rows = await pool.fetch("""
+        SELECT telegram_id, display_name, role FROM employees
+        WHERE active AND role <> 'admin'
+        ORDER BY display_name, telegram_id LIMIT 11 OFFSET $1
+    """, page * 10)
+    choices = [
+        (f"{row['display_name'][:36] or row['telegram_id']} · {ROLE_NAMES[row['role']]}",
+         f"employee:{row['telegram_id']}")
+        for row in rows[:10]
+    ]
+    if page:
+        choices.append(("← Предыдущая", f"employees:{page - 1}"))
+    if len(rows) > 10:
+        choices.append(("Следующая →", f"employees:{page + 1}"))
+    await query.message.answer("Сотрудники с доступом к CRM" if rows else "На этой странице сотрудников нет.",
+                               reply_markup=keyboard(*choices))
+
+
+@router.callback_query(F.data.regexp(r"^employee:[0-9]{1,18}$"))
+async def employee_access(query, pool):
+    await query.answer()
+    if await authorized(query, pool) != "admin":
+        return
+    user_id = int(query.data.split(":")[1])
+    row = await pool.fetchrow("""
+        SELECT display_name, role, stream FROM employees
+        WHERE telegram_id=$1 AND active AND role <> 'admin'
+    """, user_id)
+    if row is None:
+        await query.message.answer("Доступ сотрудника уже закрыт.", reply_markup=keyboard(("👥 Сотрудники", "employees:0")))
+        return
+    await query.message.answer(
+        f"{row['display_name'] or user_id}\nРоль: {ROLE_NAMES[row['role']]}\nНаправление: {row['stream'] or '—'}\n\n"
+        "Если отозвать доступ, сотруднику понадобится новая заявка. Его записи сохранятся.",
+        reply_markup=keyboard(("Подтвердить отзыв доступа", f"revoke:{user_id}"), ("Отмена", "employees:0")))
+
+
+@router.callback_query(F.data.regexp(r"^revoke:[0-9]{1,18}$"))
+async def revoke_access(query, pool):
+    await query.answer()
+    if await authorized(query, pool) != "admin":
+        return
+    user_id = int(query.data.split(":")[1])
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.fetchval("SELECT telegram_id FROM access_requests WHERE telegram_id=$1 FOR UPDATE", user_id)
+        revoked = await conn.fetchval("""
+            UPDATE employees SET active=FALSE
+            WHERE telegram_id=$1 AND active AND role <> 'admin' RETURNING telegram_id
+        """, user_id)
+        if revoked is not None:
+            await conn.execute("UPDATE access_requests SET status='revoked' WHERE telegram_id=$1", user_id)
+    await query.message.edit_text(
+        "Доступ отозван. Сотрудник может подать новую заявку." if revoked is not None else "Доступ уже закрыт или сотрудник недоступен.",
+        reply_markup=keyboard(("👥 Сотрудники", "employees:0")))
 
 
 @router.callback_query(F.data.regexp(r"^materials:[0-9]{1,9}$"))
