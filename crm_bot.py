@@ -32,12 +32,16 @@ class Telegram:
         with urlopen(request, timeout=40) as response:
             return json.load(response)["result"]
 
-    def send_saved_document(self, chat, filename, caption, data):
+    def send_saved_document(self, chat, filename, caption, data, meeting_id):
         boundary = uuid4().hex
+        keyboard = {"inline_keyboard": [[{
+            "text": "✏️ Переименовать встречу", "callback_data": f"rename:{meeting_id}",
+        }]]}
+        fields = {"chat_id": chat, "caption": caption, "reply_markup": json.dumps(keyboard)}
         safe_name = re.sub(r'["\\\r\n]', "_", filename)
         parts = [
             f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'.encode()
-            for key, value in (("chat_id", chat), ("caption", caption))
+            for key, value in fields.items()
         ]
         parts.extend([
             (f'--{boundary}\r\nContent-Disposition: form-data; name="document"; filename="{safe_name}"\r\n'
@@ -108,6 +112,23 @@ class CRM:
         self.say(chat, "\n".join(lines), (*HOME, "Ещё") if len(rows) > 10 else HOME)
         return (rows[9]["day"], rows[9]["id"]) if len(rows) > 10 else None
 
+    def handle_callback(self, callback):
+        message = callback.get("message", {})
+        chat = message.get("chat", {})
+        user = callback["from"]["id"]
+        match = re.fullmatch(r"rename:([0-9]{1,18})", callback.get("data", ""))
+        if chat.get("type") != "private" or user not in self.allowed or not match:
+            self.api.call("answerCallbackQuery", callback_query_id=callback["id"])
+            return
+        meeting_id = int(match[1])
+        row = self.db.execute("SELECT title FROM meetings WHERE id = ?", (meeting_id,)).fetchone()
+        if row is None:
+            self.api.call("answerCallbackQuery", callback_query_id=callback["id"], text="Встреча не найдена.")
+            return
+        self.api.call("answerCallbackQuery", callback_query_id=callback["id"])
+        self.say(chat["id"], f"Текущая тема: {row['title']}\nВведите новую тему или нажмите «Отмена».", ("Отмена",))
+        self.drafts[user] = {"step": "rename", "meeting_id": meeting_id}
+
     def handle(self, message):
         chat = message["chat"]["id"]
         user = message.get("from", {}).get("id")
@@ -126,7 +147,7 @@ class CRM:
             """, (int(match[1]),)).fetchone()
             if row:
                 caption = f"{row['title']}\n{row['day']} · {row['category']}\n{row['partner'] or WITHOUT_PARTNER}"
-                self.api.send_saved_document(chat, row["filename"], caption, row["document"])
+                self.api.send_saved_document(chat, row["filename"], caption, row["document"], row["id"])
             else:
                 self.say(chat, "Встреча не найдена.")
             return
@@ -134,6 +155,20 @@ class CRM:
         if text in ("/start", "/cancel"):
             self.drafts.pop(user, None)
             self.say(chat, "Архив встреч и база партнёров. Для отмены введите /cancel.", HOME)
+            return
+        draft = self.drafts.get(user, {})
+        if draft.get("step") == "rename":
+            if text == "Отмена":
+                self.drafts.pop(user, None)
+                self.say(chat, "Переименование отменено.", HOME)
+            elif 0 < len(text) <= 200:
+                meeting_id = draft["meeting_id"]
+                with self.db:
+                    self.db.execute("UPDATE meetings SET title = ? WHERE id = ?", (text, meeting_id))
+                self.drafts.pop(user, None)
+                self.say(chat, f"Тема обновлена. Открыть карточку /m{meeting_id}", HOME)
+            else:
+                self.say(chat, "Введите новую тему длиной до 200 символов.", ("Отмена",))
             return
         if text in HOME:
             if text == HOME[0]:
@@ -159,7 +194,6 @@ class CRM:
             self.say(chat, "Выберите категорию встречи.", CATEGORIES)
             return
 
-        draft = self.drafts.get(user, {})
         step = draft.get("step")
         if step == "category" and text in CATEGORIES:
             draft.update(category=text, step="partner_pick")
@@ -274,13 +308,19 @@ def main():
     api = Telegram(token)
     crm = CRM(api, sqlite3.connect(path), allowed, timezone)
     offset = 0
+    menu_registered = False
     print("Бот запущен.", flush=True)
     while True:
         try:
-            updates = api.call("getUpdates", offset=offset, timeout=25, allowed_updates=["message"])
+            if not menu_registered:
+                api.call("setMyCommands", commands=[{"command": "start", "description": "🚀 Старт · открыть меню CRM"}])
+                menu_registered = True
+            updates = api.call("getUpdates", offset=offset, timeout=25, allowed_updates=["message", "callback_query"])
             for update in updates:
                 if "message" in update:
                     crm.handle(update["message"])
+                elif "callback_query" in update:
+                    crm.handle_callback(update["callback_query"])
                 offset = update["update_id"] + 1
         except (URLError, TimeoutError, OSError, KeyError, ValueError) as error:
             print(f"Ошибка Telegram ({type(error).__name__}). Повтор через 5 секунд.", flush=True)
@@ -288,4 +328,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nБот остановлен.")
