@@ -22,6 +22,7 @@ from worker.reminders import reminders
 router = Router()
 STREAMS = ("Инфопартнёры", "Венчурный блок", "Бизнес-клубы", "Маркетинг")
 LIMIT = 10 * 1024 * 1024
+RESERVATIONS_ENABLED = os.getenv("RESERVATIONS_ENABLED", "").lower() == "true"
 
 
 class Flow(StatesGroup):
@@ -52,11 +53,14 @@ async def authorized(event, pool):
 
 
 async def home(message):
-    await message.answer("CRM партнёрского блока", reply_markup=keyboard(
+    choices = [
         ("📝 Встреча с партнёром", "meeting"), ("🤝 Партнёры и заметки", "partners"),
-        ("🔎 Найти встречу", "search"), ("✋ Хочу написать", "reserve"),
+        ("🔎 Найти встречу", "search"),
         ("💬 Обсуждение команды", "team"),
-    ))
+    ]
+    if RESERVATIONS_ENABLED:
+        choices.append(("✋ Хочу написать", "reserve"))
+    await message.answer("CRM партнёрского блока", reply_markup=keyboard(*choices))
 
 
 @router.message(CommandStart())
@@ -76,6 +80,9 @@ async def back(query, state: FSMContext, pool):
 
 @router.callback_query(F.data.in_({"meeting", "partners", "reserve", "team", "search"}))
 async def begin(query, state: FSMContext, pool):
+    if query.data == "reserve" and not RESERVATIONS_ENABLED:
+        await query.answer("Функция пока на паузе.")
+        return
     await query.answer()
     if not await authorized(query, pool):
         return
@@ -175,6 +182,10 @@ async def partner_action(message, state, pool, partner):
     if data["mode"] == "meeting":
         await choose_date(message, state)
     elif data["mode"] == "reserve":
+        if not RESERVATIONS_ENABLED:
+            await state.clear()
+            await home(message)
+            return
         await message.answer(f"{partner['name']}\nСтатус: {partner['status']}",
                              reply_markup=keyboard(("✋ Забронировать", f"book:{partner['id']}")))
     else:
@@ -199,6 +210,9 @@ async def partner_action(message, state, pool, partner):
 
 @router.callback_query(F.data.regexp(r"^book:[0-9]{1,18}$"))
 async def reserve(query, state: FSMContext, pool, reservation_days):
+    if not RESERVATIONS_ENABLED:
+        await query.answer("Функция пока на паузе.")
+        return
     await query.answer()
     if not await authorized(query, pool):
         return
