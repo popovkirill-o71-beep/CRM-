@@ -1,0 +1,4 @@
+aiogram>=3.13,<4
+asyncpg>=0.29,<1
+redis>=5,<7
+pypdf>=5,<7

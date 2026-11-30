@@ -1,5 +1,4 @@
-data/
 .env
-.env.*
 __pycache__/
+legacy/
 *.sqlite3*
