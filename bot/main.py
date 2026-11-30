@@ -3,6 +3,8 @@ import datetime as dt
 import io
 import os
 from contextlib import suppress
+from functools import partial
+from hashlib import sha256
 from pathlib import Path
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
@@ -67,6 +69,10 @@ async def authorized(event, pool):
 
 
 async def home(message):
+    await send_home(message.answer)
+
+
+async def send_home(send):
     choices = [
         ("📝 Встреча с партнёром", "meeting"), ("🤝 Партнёры и заметки", "partners"),
         ("🔎 Найти встречу", "search"),
@@ -77,7 +83,7 @@ async def home(message):
     ]
     if RESERVATIONS_ENABLED:
         choices.append(("✋ Хочу написать", "reserve"))
-    await message.answer(
+    await send(
         "Привет! Здесь можно сохранить конспект встречи с партнёром или обсуждения команды.\n\n"
         "📂 Все встречи — открой архив и скачай исходный конспект.\n"
         "🔎 Найти встречу — ищи по теме или словам из конспекта.\n"
@@ -218,8 +224,25 @@ async def decide_registration(query, pool, bot: Bot):
         return
     decision = "одобрена" if approved else "отклонена"
     await query.message.edit_text(f"Заявка {decision}. {row['display_name']} · {ROLE_NAMES[row['requested_role']]}")
+    if approved:
+        await send_onboarding(bot, pool, user_id)
+    else:
+        with suppress(TelegramAPIError):
+            await bot.send_message(user_id, "Твоя заявка отклонена.")
+
+
+async def send_onboarding(bot, pool, user_id):
+    materials = await pool.fetch("SELECT filename, content FROM team_materials WHERE onboarding ORDER BY id")
     with suppress(TelegramAPIError):
-        await bot.send_message(user_id, f"Твоя заявка {decision}." + (" Нажми /start, чтобы открыть CRM." if approved else ""))
+        text = "Твоя заявка одобрена. Доступ к CRM открыт."
+        if materials:
+            text += " Ниже — материалы о нашей команде и работе с партнёрами."
+        await bot.send_message(user_id, text)
+    for material in materials:
+        with suppress(TelegramAPIError):
+            await bot.send_document(user_id, BufferedInputFile(material["content"], filename=material["filename"]))
+    with suppress(TelegramAPIError):
+        await send_home(partial(bot.send_message, user_id))
 
 
 @router.callback_query(F.data == "profile")
@@ -254,18 +277,24 @@ async def list_materials(query, state: FSMContext, pool):
         choices.append(("Следующая →", f"materials:{page + 1}"))
     if role == "admin":
         choices.append(("➕ Загрузить материал", "material_upload"))
+        choices.append(("📨 Для новых сотрудников", "material_onboarding"))
     text = f"Материалы команды · страница {page + 1}" if rows else "На этой странице пока нет материалов."
     await query.message.answer(text, reply_markup=keyboard(*choices))
 
 
-@router.callback_query(F.data == "material_upload")
+@router.callback_query(F.data.in_({"material_upload", "material_onboarding"}))
 async def begin_material_upload(query, state: FSMContext, pool):
     await query.answer()
     if await authorized(query, pool) != "admin":
         return
     await state.clear()
     await state.set_state(Materials.upload)
-    await query.message.answer("Пришли общий документ как файл до 10 МБ. Его смогут скачать все сотрудники с доступом.",
+    onboarding = query.data == "material_onboarding"
+    await state.update_data(onboarding=onboarding)
+    text = "Пришли документ как файл до 10 МБ. "
+    text += ("Он появится в материалах команды и будет отправляться новым сотрудникам после одобрения."
+             if onboarding else "Его смогут скачать все сотрудники с доступом.")
+    await query.message.answer(text,
                                reply_markup=keyboard(("Отмена", "materials:0")))
 
 
@@ -288,14 +317,15 @@ async def upload_material(message, state: FSMContext, pool, bot: Bot):
     if len(content) > LIMIT:
         await message.answer("Файл превышает 10 МБ.")
         return
+    onboarding = (await state.get_data()).get("onboarding", False)
     await pool.execute("""
-        INSERT INTO team_materials(filename, content, uploaded_by, telegram_message_id)
-        VALUES ($1,$2,$3,$4) ON CONFLICT (uploaded_by, telegram_message_id) DO NOTHING
-    """, doc.file_name or "material", content, message.from_user.id, message.message_id)
+        INSERT INTO team_materials(filename, content, uploaded_by, telegram_message_id, onboarding)
+        VALUES ($1,$2,$3,$4,$5) ON CONFLICT (uploaded_by, telegram_message_id) DO NOTHING
+    """, doc.file_name or "material", content, message.from_user.id, message.message_id, onboarding)
     await state.clear()
     await message.answer("Материал сохранён и доступен сотрудникам.",
                          reply_markup=keyboard(("📎 Открыть материалы", "materials:0"),
-                                               ("➕ Загрузить ещё", "material_upload")))
+                                               ("➕ Загрузить ещё", "material_onboarding" if onboarding else "material_upload")))
 
 
 @router.callback_query(F.data.regexp(r"^material:[0-9]{1,18}$"))
@@ -825,6 +855,27 @@ async def delete_meeting(query, pool):
         reply_markup=keyboard())
 
 
+async def seed_onboarding_materials(pool, admin, directory):
+    if not directory.is_dir():
+        return
+    for file in sorted(directory.iterdir()):
+        if file.suffix.lower() not in {".pdf", ".docx"} or not file.is_file() or file.stat().st_size > LIMIT:
+            continue
+        content = file.read_bytes()
+        message_id = -int.from_bytes(sha256(content).digest()[:7], "big") - 1
+        async with pool.acquire() as conn, conn.transaction():
+            existing = await conn.fetchval("SELECT id FROM team_materials WHERE content=$1 ORDER BY id LIMIT 1", content)
+            if existing is not None:
+                await conn.execute("UPDATE team_materials SET onboarding=TRUE WHERE id=$1", existing)
+            else:
+                await conn.execute("""
+                    INSERT INTO team_materials(filename,content,uploaded_by,telegram_message_id,onboarding)
+                    VALUES($1,$2,$3,$4,TRUE)
+                    ON CONFLICT(uploaded_by,telegram_message_id) DO UPDATE SET onboarding=TRUE
+                """, file.name, content, admin, message_id)
+        print(f"Материал для новых сотрудников: {file.name}", flush=True)
+
+
 async def main():
     ready = Path("/tmp/crm-ready")
     ready.unlink(missing_ok=True)
@@ -836,6 +887,7 @@ async def main():
     try:
         if legacy := os.getenv("LEGACY_DB"):
             print(f"Перенесено встреч: {await import_legacy(pool, legacy)}", flush=True)
+        await seed_onboarding_materials(pool, admin, Path("/legacy/team-materials"))
         async with Bot(os.environ["BOT_TOKEN"]) as bot:
             ready.touch()
             task = asyncio.create_task(reminders(bot, pool))
