@@ -392,18 +392,19 @@ async def ask_status(message, state):
         *[(name, f"status:{i}") for i, name in enumerate(STATUSES)], ("Без изменений", "status:skip")))
 
 
-@router.callback_query(StateFilter(Flow.status), F.data.regexp(r"^status:([0-6]|skip)$"))
+@router.callback_query(StateFilter(Flow.status, Flow.preview), F.data.regexp(r"^status:([0-6]|skip)$"))
 async def status(query, state: FSMContext, pool):
     await query.answer()
     if await authorized(query, pool):
         index = query.data.split(":")[1]
         if index != "skip":
             await state.update_data(status=STATUSES[int(index)])
+        else:
+            await state.update_data(status=None)
         await preview(query.message, state)
 
 
 async def preview(message, state):
-    await state.set_state(Flow.preview)
     data = await state.get_data()
     confidentiality = "Да" if data.get("confidential") else "Нет"
     text = "\n".join([
@@ -412,10 +413,11 @@ async def preview(message, state):
         f"Следующий шаг: {data.get('next_step') or '—'}",
         f"Срок: {data.get('due_on') or '—'}",
         f"Статус: {data.get('status') or 'без изменений'}",
-        f"Конфиденциально: {confidential}",
+        f"Конфиденциально: {confidentiality}",
     ])
     await message.answer(text, reply_markup=keyboard(
         ("✅ Сохранить", "save"), ("🔒 Конфиденциальность", "private"), ("✏️ Изменить тему", "retitle")))
+    await state.set_state(Flow.preview)
 
 
 @router.callback_query(StateFilter(Flow.preview), F.data.in_({"private", "retitle"}))
