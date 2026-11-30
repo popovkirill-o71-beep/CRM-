@@ -1,0 +1,1 @@
+ALTER TABLE team_materials ADD COLUMN onboarding BOOLEAN NOT NULL DEFAULT FALSE;
