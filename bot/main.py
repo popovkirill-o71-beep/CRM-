@@ -22,6 +22,7 @@ from worker.reminders import reminders
 
 router = Router()
 STREAMS = ("Инфопартнёры", "Венчурный блок", "Бизнес-клубы", "Маркетинг")
+REGISTRATION_STREAMS = (*STREAMS, "Другое")
 LIMIT = 10 * 1024 * 1024
 RESERVATIONS_ENABLED = os.getenv("RESERVATIONS_ENABLED", "").lower() == "true"
 
@@ -47,6 +48,10 @@ class Registration(StatesGroup):
     role = State()
 
 
+class Materials(StatesGroup):
+    upload = State()
+
+
 ROLE_NAMES = {"admin": "Администратор", "lead": "Тимлид", "member": "Участник"}
 
 def keyboard(*choices):
@@ -67,11 +72,20 @@ async def home(message):
         ("🔎 Найти встречу", "search"),
         ("💬 Обсуждение команды", "team"),
         ("📂 Все встречи", "archive:0"),
+        ("📎 Материалы команды", "materials:0"),
         ("👤 Мой профиль", "profile"),
     ]
     if RESERVATIONS_ENABLED:
         choices.append(("✋ Хочу написать", "reserve"))
-    await message.answer("CRM партнёрского блока", reply_markup=keyboard(*choices))
+    await message.answer(
+        "Привет! Здесь можно сохранить конспект встречи с партнёром или обсуждения команды.\n\n"
+        "📂 Все встречи — открой архив и скачай исходный конспект.\n"
+        "🔎 Найти встречу — ищи по теме или словам из конспекта.\n"
+        "🤝 Партнёры и заметки — смотри историю общения и добавляй заметки.\n"
+        "📎 Материалы команды — скачивай общие документы о команде и проекте.\n\n"
+        "К встрече можно добавить следующий шаг и срок. Бот напомнит о нём в день срока.",
+        reply_markup=keyboard(*choices),
+    )
 
 
 @router.message(CommandStart())
@@ -118,13 +132,13 @@ async def registration_name(message, state: FSMContext):
     await state.set_state(Registration.stream)
     await message.answer("Шаг 2 из 3. Выбери направление.", reply_markup=InlineKeyboardMarkup(
         inline_keyboard=[[InlineKeyboardButton(text=stream, callback_data=f"regstream:{i}")]
-                         for i, stream in enumerate(STREAMS)]))
+                         for i, stream in enumerate(REGISTRATION_STREAMS)]))
 
 
-@router.callback_query(StateFilter(Registration.stream), F.data.regexp(r"^regstream:[0-3]$"))
+@router.callback_query(StateFilter(Registration.stream), F.data.regexp(r"^regstream:[0-4]$"))
 async def registration_stream(query, state: FSMContext):
     await query.answer()
-    await state.update_data(stream=STREAMS[int(query.data[-1])])
+    await state.update_data(stream=REGISTRATION_STREAMS[int(query.data[-1])])
     await state.set_state(Registration.role)
     await query.message.answer("Шаг 3 из 3. Выбери свою роль в команде.", reply_markup=InlineKeyboardMarkup(
         inline_keyboard=[[InlineKeyboardButton(text=ROLE_NAMES[role], callback_data=f"regrole:{role}")
@@ -219,6 +233,84 @@ async def profile(query, pool):
     name = row["display_name"] or query.from_user.full_name
     await query.message.answer(f"{name}\nРоль: {ROLE_NAMES[role]}\nНаправление: {row['stream'] or '—'}\nСтатус: доступ открыт",
                                reply_markup=keyboard(*choices))
+
+
+@router.callback_query(F.data.regexp(r"^materials:[0-9]{1,9}$"))
+async def list_materials(query, state: FSMContext, pool):
+    await query.answer()
+    role = await authorized(query, pool)
+    if not role:
+        return
+    if await state.get_state() == Materials.upload.state:
+        await state.clear()
+    page = int(query.data.split(":")[1])
+    rows = await pool.fetch("""
+        SELECT id, filename FROM team_materials ORDER BY id DESC LIMIT 11 OFFSET $1
+    """, page * 10)
+    choices = [(f"📄 {row['filename'][:50]}", f"material:{row['id']}") for row in rows[:10]]
+    if page:
+        choices.append(("← Предыдущая", f"materials:{page - 1}"))
+    if len(rows) > 10:
+        choices.append(("Следующая →", f"materials:{page + 1}"))
+    if role == "admin":
+        choices.append(("➕ Загрузить материал", "material_upload"))
+    text = f"Материалы команды · страница {page + 1}" if rows else "На этой странице пока нет материалов."
+    await query.message.answer(text, reply_markup=keyboard(*choices))
+
+
+@router.callback_query(F.data == "material_upload")
+async def begin_material_upload(query, state: FSMContext, pool):
+    await query.answer()
+    if await authorized(query, pool) != "admin":
+        return
+    await state.clear()
+    await state.set_state(Materials.upload)
+    await query.message.answer("Пришли общий документ как файл до 10 МБ. Его смогут скачать все сотрудники с доступом.",
+                               reply_markup=keyboard(("Отмена", "materials:0")))
+
+
+@router.message(Materials.upload)
+async def upload_material(message, state: FSMContext, pool, bot: Bot):
+    if await authorized(message, pool) != "admin":
+        await state.clear()
+        return
+    doc = message.document
+    if doc is None or (doc.file_size or 0) > LIMIT:
+        await message.answer("Пришли документ как файл до 10 МБ.")
+        return
+    try:
+        file = await bot.get_file(doc.file_id)
+        buffer = await bot.download_file(file.file_path, destination=io.BytesIO())
+        content = buffer.getvalue()
+    except (TelegramAPIError, OSError):
+        await message.answer("Не удалось загрузить файл. Пришли его ещё раз.")
+        return
+    if len(content) > LIMIT:
+        await message.answer("Файл превышает 10 МБ.")
+        return
+    await pool.execute("""
+        INSERT INTO team_materials(filename, content, uploaded_by, telegram_message_id)
+        VALUES ($1,$2,$3,$4) ON CONFLICT (uploaded_by, telegram_message_id) DO NOTHING
+    """, doc.file_name or "material", content, message.from_user.id, message.message_id)
+    await state.clear()
+    await message.answer("Материал сохранён и доступен сотрудникам.",
+                         reply_markup=keyboard(("📎 Открыть материалы", "materials:0"),
+                                               ("➕ Загрузить ещё", "material_upload")))
+
+
+@router.callback_query(F.data.regexp(r"^material:[0-9]{1,18}$"))
+async def open_material(query, pool):
+    await query.answer()
+    if not await authorized(query, pool):
+        return
+    row = await pool.fetchrow("SELECT filename, content FROM team_materials WHERE id=$1",
+                              int(query.data.split(":")[1]))
+    markup = keyboard(("📎 К списку материалов", "materials:0"))
+    if row is None:
+        await query.message.answer("Материал не найден.", reply_markup=markup)
+        return
+    await query.message.answer_document(BufferedInputFile(row["content"], filename=row["filename"]),
+                                        reply_markup=markup)
 
 
 @router.callback_query(F.data == "home")
