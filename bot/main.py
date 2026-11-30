@@ -57,6 +57,7 @@ async def home(message):
         ("📝 Встреча с партнёром", "meeting"), ("🤝 Партнёры и заметки", "partners"),
         ("🔎 Найти встречу", "search"),
         ("💬 Обсуждение команды", "team"),
+        ("📂 Все встречи", "archive:0"),
     ]
     if RESERVATIONS_ENABLED:
         choices.append(("✋ Хочу написать", "reserve"))
@@ -498,6 +499,28 @@ async def search(message, pool):
     """, message.text, message.from_user.id, role == "admin")
     await message.answer("Результаты поиска" if rows else "Совпадений нет.", reply_markup=keyboard(
         *[(f"{r['day']} · {r['title'][:42]}", f"m:{r['id']}") for r in rows]))
+
+
+@router.callback_query(F.data.regexp(r"^archive:[0-9]{1,9}$"))
+async def archive(query, pool):
+    await query.answer()
+    role = await authorized(query, pool)
+    if not role:
+        return
+    page = int(query.data.split(":")[1])
+    page_size = 10
+    rows = await pool.fetch("""
+        SELECT id, title, day FROM meetings
+        WHERE deleted_at IS NULL AND (NOT confidential OR author_id=$1 OR $2)
+        ORDER BY day DESC, id DESC LIMIT $3 OFFSET $4
+    """, query.from_user.id, role == "admin", page_size + 1, page * page_size)
+    choices = [(f"{row['day']} · {row['title'][:42]}", f"m:{row['id']}") for row in rows[:page_size]]
+    if page:
+        choices.append(("← Предыдущая", f"archive:{page - 1}"))
+    if len(rows) > page_size:
+        choices.append(("Следующая →", f"archive:{page + 1}"))
+    title = f"Все встречи · страница {page + 1}" if rows else "На этой странице встреч нет."
+    await query.message.answer(title, reply_markup=keyboard(*choices))
 
 
 @router.callback_query(F.data.regexp(r"^m:[0-9]{1,18}$"))
