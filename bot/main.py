@@ -507,16 +507,57 @@ async def open_meeting(query, pool):
     if not role:
         return
     row = await pool.fetchrow("""
-        SELECT m.title,m.day,a.filename,a.content FROM meetings m
+        SELECT m.title,m.day,m.author_id,a.filename,a.content FROM meetings m
         JOIN attachments a ON a.meeting_id=m.id
         WHERE m.id=$1 AND m.deleted_at IS NULL AND (NOT m.confidential OR m.author_id=$2 OR $3)
         ORDER BY a.id LIMIT 1
     """, int(query.data[2:]), query.from_user.id, role == "admin")
     if row:
+        meeting_id = int(query.data[2:])
+        choices = []
+        if role == "admin" or row["author_id"] == query.from_user.id:
+            choices.append(("🗑 Удалить встречу", f"delete:{meeting_id}"))
         await query.message.answer_document(BufferedInputFile(row["content"], filename=row["filename"]),
-                                            caption=f"{row['title']} · {row['day']}", reply_markup=keyboard())
+                                            caption=f"{row['title']} · {row['day']}", reply_markup=keyboard(*choices))
     else:
         await query.message.answer("Встреча недоступна.", reply_markup=keyboard())
+
+
+@router.callback_query(F.data.regexp(r"^delete:[0-9]{1,18}$"))
+async def confirm_delete(query, pool):
+    role = await authorized(query, pool)
+    if not role:
+        await query.answer()
+        return
+    meeting_id = int(query.data.split(":")[1])
+    title = await pool.fetchval("""
+        SELECT title FROM meetings WHERE id=$1 AND deleted_at IS NULL
+          AND (author_id=$2 OR $3)
+    """, meeting_id, query.from_user.id, role == "admin")
+    if title is None:
+        await query.answer("Встреча недоступна для удаления.", show_alert=True)
+        return
+    await query.answer()
+    await query.message.answer(f"Удалить встречу «{title}» из архива?", reply_markup=keyboard(
+        ("🗑 Подтвердить удаление", f"remove:{meeting_id}"), ("Отмена", "home")))
+
+
+@router.callback_query(F.data.regexp(r"^remove:[0-9]{1,18}$"))
+async def delete_meeting(query, pool):
+    role = await authorized(query, pool)
+    if not role:
+        await query.answer()
+        return
+    meeting_id = int(query.data.split(":")[1])
+    row = await pool.fetchrow("""
+        UPDATE meetings SET deleted_at=now()
+        WHERE id=$1 AND deleted_at IS NULL AND (author_id=$2 OR $3)
+        RETURNING id
+    """, meeting_id, query.from_user.id, role == "admin")
+    await query.answer()
+    await query.message.edit_text(
+        "Встреча удалена из архива." if row else "Встреча недоступна или уже удалена.",
+        reply_markup=keyboard())
 
 
 async def main():
