@@ -48,6 +48,7 @@ class Registration(StatesGroup):
     name = State()
     stream = State()
     role = State()
+    custom_role = State()
 
 
 class Materials(StatesGroup):
@@ -151,7 +152,12 @@ async def registration_name(message, state: FSMContext):
 @router.callback_query(StateFilter(Registration.stream), F.data.regexp(r"^regstream:[0-4]$"))
 async def registration_stream(query, state: FSMContext):
     await query.answer()
-    await state.update_data(stream=REGISTRATION_STREAMS[int(query.data[-1])])
+    stream = REGISTRATION_STREAMS[int(query.data[-1])]
+    await state.update_data(stream=stream)
+    if stream == "Другое":
+        await state.set_state(Registration.custom_role)
+        await query.message.answer("Шаг 3 из 3. Напиши, какая у тебя роль в команде. Например: «Дизайнер» или «Организатор мероприятий».")
+        return
     await state.set_state(Registration.role)
     await query.message.answer("Шаг 3 из 3. Выбери свою роль в команде.", reply_markup=InlineKeyboardMarkup(
         inline_keyboard=[[InlineKeyboardButton(text=ROLE_NAMES[role], callback_data=f"regrole:{role}")
@@ -168,29 +174,40 @@ def request_actions(user_id):
 @router.callback_query(StateFilter(Registration.role), F.data.regexp(r"^regrole:(member|lead)$"))
 async def submit_registration(query, state: FSMContext, pool, bot: Bot, admin):
     await query.answer()
-    user_id = query.from_user.id
-    role = query.data.split(":")[1]
+    await save_registration(query.message, query.from_user.id, state, pool, bot, admin, query.data.split(":")[1])
+
+
+@router.message(Registration.custom_role, F.text)
+async def custom_registration_role(message, state: FSMContext, pool, bot: Bot, admin):
+    team_role = " ".join(message.text.split())
+    if not 2 <= len(team_role) <= 100:
+        await message.answer("Напиши роль в команде одним сообщением, от 2 до 100 символов.")
+        return
+    await save_registration(message, message.from_user.id, state, pool, bot, admin, "member", team_role)
+
+
+async def save_registration(message, user_id, state, pool, bot, admin, role, team_role=None):
     data = await state.get_data()
     saved = await pool.fetchval("""
-        INSERT INTO access_requests(telegram_id,display_name,requested_role,stream)
-        VALUES ($1,$2,$3,$4)
+        INSERT INTO access_requests(telegram_id,display_name,requested_role,stream,team_role)
+        VALUES ($1,$2,$3,$4,$5)
         ON CONFLICT(telegram_id) DO UPDATE SET
             display_name=EXCLUDED.display_name, requested_role=EXCLUDED.requested_role,
-            stream=EXCLUDED.stream, status='pending'
+            stream=EXCLUDED.stream, team_role=EXCLUDED.team_role, status='pending'
         WHERE access_requests.status IN ('rejected', 'revoked')
         RETURNING telegram_id
-    """, user_id, data["display_name"], role, data["stream"])
+    """, user_id, data["display_name"], role, data["stream"], team_role)
     await state.clear()
     if saved is None:
-        await query.message.answer("Заявка уже подана.")
+        await message.answer("Заявка уже подана.")
         return
     try:
-        await bot.send_message(admin, f"Заявка в CRM\n{data['display_name']} · {ROLE_NAMES[role]}\n{data['stream']}",
+        await bot.send_message(admin, f"Заявка в CRM\n{data['display_name']} · {team_role or ROLE_NAMES[role]}\n{data['stream']}",
                                reply_markup=request_actions(user_id))
     except TelegramAPIError:
-        await query.message.answer("Заявка сохранена. Администратор увидит её в разделе «Заявки на доступ».")
+        await message.answer("Заявка сохранена. Администратор увидит её в разделе «Заявки на доступ».")
         return
-    await query.message.answer("Заявка отправлена. Доступ откроется после одобрения.")
+    await message.answer("Заявка отправлена. Доступ откроется после одобрения.")
 
 
 @router.callback_query(F.data == "access_requests")
@@ -202,7 +219,7 @@ async def pending_requests(query, pool):
     if not rows:
         await query.message.answer("Новых заявок нет.", reply_markup=keyboard())
     for row in rows:
-        await query.message.answer(f"{row['display_name']} · {ROLE_NAMES[row['requested_role']]}\n{row['stream']}",
+        await query.message.answer(f"{row['display_name']} · {row['team_role'] or ROLE_NAMES[row['requested_role']]}\n{row['stream']}",
                                    reply_markup=request_actions(row["telegram_id"]))
 
 
@@ -220,17 +237,17 @@ async def decide_registration(query, pool, bot: Bot):
         """, user_id, "approved" if approved else "rejected")
         if row and approved:
             await conn.execute("""
-                INSERT INTO employees(telegram_id,display_name,role,stream) VALUES($1,$2,$3,$4)
+                INSERT INTO employees(telegram_id,display_name,role,stream,team_role) VALUES($1,$2,$3,$4,$5)
                 ON CONFLICT(telegram_id) DO UPDATE SET display_name=EXCLUDED.display_name,
-                    role=EXCLUDED.role, stream=EXCLUDED.stream, active=TRUE
+                    role=EXCLUDED.role, stream=EXCLUDED.stream, team_role=EXCLUDED.team_role, active=TRUE
                 WHERE employees.role <> 'admin'
-            """, user_id, row["display_name"], row["requested_role"], row["stream"])
+            """, user_id, row["display_name"], row["requested_role"], row["stream"], row["team_role"])
     await query.answer()
     if row is None:
         await query.message.edit_text("Заявка уже обработана.")
         return
     decision = "одобрена" if approved else "отклонена"
-    await query.message.edit_text(f"Заявка {decision}. {row['display_name']} · {ROLE_NAMES[row['requested_role']]}")
+    await query.message.edit_text(f"Заявка {decision}. {row['display_name']} · {row['team_role'] or ROLE_NAMES[row['requested_role']]}")
     if approved:
         await send_onboarding(bot, pool, user_id)
     else:
@@ -262,11 +279,11 @@ async def profile(query, pool):
     role = await authorized(query, pool)
     if not role:
         return
-    row = await pool.fetchrow("SELECT display_name,stream FROM employees WHERE telegram_id=$1", query.from_user.id)
+    row = await pool.fetchrow("SELECT display_name,stream,team_role FROM employees WHERE telegram_id=$1", query.from_user.id)
     choices = (("📋 Заявки на доступ", "access_requests"),
                ("👥 Сотрудники", "employees:0")) if role == "admin" else ()
     name = row["display_name"] or query.from_user.full_name
-    await query.message.answer(f"{name}\nРоль: {ROLE_NAMES[role]}\nНаправление: {row['stream'] or '—'}\nСтатус: доступ открыт",
+    await query.message.answer(f"{name}\nРоль: {row['team_role'] or ROLE_NAMES[role]}\nНаправление: {row['stream'] or '—'}\nСтатус: доступ открыт",
                                reply_markup=keyboard(*choices))
 
 
@@ -301,14 +318,14 @@ async def employee_access(query, pool):
         return
     user_id = int(query.data.split(":")[1])
     row = await pool.fetchrow("""
-        SELECT display_name, role, stream FROM employees
+        SELECT display_name, role, stream, team_role FROM employees
         WHERE telegram_id=$1 AND active AND role <> 'admin'
     """, user_id)
     if row is None:
         await query.message.answer("Доступ сотрудника уже закрыт.", reply_markup=keyboard(("👥 Сотрудники", "employees:0")))
         return
     await query.message.answer(
-        f"{row['display_name'] or user_id}\nРоль: {ROLE_NAMES[row['role']]}\nНаправление: {row['stream'] or '—'}\n\n"
+        f"{row['display_name'] or user_id}\nРоль: {row['team_role'] or ROLE_NAMES[row['role']]}\nНаправление: {row['stream'] or '—'}\n\n"
         "Если отозвать доступ, сотруднику понадобится новая заявка. Его записи сохранятся.",
         reply_markup=keyboard(("Подтвердить отзыв доступа", f"revoke:{user_id}"), ("Отмена", "employees:0")))
 
