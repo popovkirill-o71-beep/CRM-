@@ -122,6 +122,7 @@ async def merge_partners(pool, admin_id, source_id, target_id):
             UPDATE partners t SET contact=coalesce(t.contact,s.contact),
                 telegram_username=coalesce(t.telegram_username,s.telegram_username),
                 phone_number=coalesce(t.phone_number,s.phone_number),
+                owner_id=coalesce(t.owner_id,s.owner_id),
                 last_contact_at=greatest(t.last_contact_at,s.last_contact_at)
             FROM partners s WHERE t.id=$2 AND s.id=$1
         """, source_id, target_id)
