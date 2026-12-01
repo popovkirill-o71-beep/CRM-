@@ -20,7 +20,9 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from pypdf.errors import PdfReadError
 
 from bot.storage import extract_text, import_legacy, open_database
-from worker.reminders import reminders
+from bot.reporting import format_export
+from bot.partner_import import apply_import, merge_partners, prepare_import, table_rows
+from worker.reminders import reminders, weekly_report
 
 
 router = Router()
@@ -70,6 +72,16 @@ class PartnerContact(StatesGroup):
 
 class PartnerAliases(StatesGroup):
     value = State()
+
+
+class PartnerImport(StatesGroup):
+    upload = State()
+    confirm = State()
+
+
+class PartnerMerge(StatesGroup):
+    search = State()
+    confirm = State()
 
 
 
@@ -303,10 +315,141 @@ async def profile(query, pool):
         return
     row = await pool.fetchrow("SELECT display_name,stream,team_role FROM employees WHERE telegram_id=$1", query.from_user.id)
     choices = (("📋 Заявки на доступ", "access_requests"), ("👥 Сотрудники", "employees:0"),
-               ("💬 Очередь обратной связи", "fb_queue:pending:0")) if role == "admin" else ()
+               ("💬 Очередь обратной связи", "fb_queue:pending:0"),
+               ("📊 Сводка за неделю", "weekly_report"),
+               ("📥 Импорт партнёров", "partner_import")) if role == "admin" else ()
+    if role in {"admin", "lead"}:
+        choices += (("📤 Выгрузить конспекты", "exports"),)
     name = row["display_name"] or query.from_user.full_name
     await query.message.answer(f"{name}\nРоль: {row['team_role'] or ROLE_NAMES[role]}\nНаправление: {row['stream'] or '—'}\nСтатус: доступ открыт",
                                reply_markup=keyboard(*choices))
+
+
+@router.callback_query(F.data == "weekly_report")
+async def show_weekly_report(query, pool):
+    await query.answer()
+    if await authorized(query, pool) != "admin":
+        return
+    day = today()
+    report = await weekly_report(pool, day - dt.timedelta(days=day.weekday()), day)
+    await show_archive_screen(query.message, report, keyboard(("← Мой профиль", "profile")))
+
+
+@router.callback_query(F.data == "partner_import")
+async def begin_partner_import(query, state: FSMContext, pool):
+    await query.answer()
+    if await authorized(query, pool) != "admin":
+        return
+    await state.clear()
+    await state.set_state(PartnerImport.upload)
+    await show_archive_screen(query.message,
+        "Пришлите XLSX или Word с таблицей до 500 строк.\n"
+        "Первая строка: «Название», «Направление», «Статус». "
+        "Если указано только название, бот поставит «Другое» и «Лид».",
+        keyboard(("← Мой профиль", "profile")))
+
+
+@router.message(PartnerImport.upload, F.document)
+async def preview_partner_import(message, state: FSMContext, pool, bot: Bot):
+    if await authorized(message, pool) != "admin":
+        return
+    doc = message.document
+    name = doc.file_name or ""
+    if not name.lower().endswith((".xlsx", ".docx")) or (doc.file_size or 0) > LIMIT:
+        await message.answer("Пришлите XLSX или DOCX до 10 МБ.")
+        return
+    try:
+        file = await bot.get_file(doc.file_id)
+        buffer = await bot.download_file(file.file_path, destination=io.BytesIO())
+        if buffer.getbuffer().nbytes > LIMIT:
+            raise ValueError("Файл превышает 10 МБ.")
+        rows = await asyncio.to_thread(table_rows, name, buffer.getvalue())
+        existing = await pool.fetch("SELECT name_key AS key FROM partners UNION SELECT alias_key FROM partner_aliases")
+        ready, skipped = prepare_import(rows, (row["key"] for row in existing), REGISTRATION_STREAMS, STATUSES)
+    except ValueError as error:
+        await message.answer(str(error)[:300])
+        return
+    except (TelegramAPIError, OSError, BadZipFile, ParseError, KeyError):
+        await message.answer("Не удалось прочитать таблицу. Проверьте, что файл открывается.")
+        return
+    lines = [f"Предпросмотр: к добавлению {len(ready)}, пропущено {len(skipped)}."]
+    if ready:
+        lines.extend(("", "Новые карточки", *[f"• {row[0]}" for row in ready[:8]]))
+    if skipped:
+        lines.extend(("", "Примеры пропущенных строк", *skipped[:8]))
+    choices = [("Загрузить другую таблицу", "partner_import")]
+    if ready:
+        await state.update_data(partner_import_rows=ready)
+        await state.set_state(PartnerImport.confirm)
+        choices.insert(0, ("✅ Добавить новые карточки", "partner_import_confirm"))
+    await message.answer("\n".join(lines), reply_markup=keyboard(*choices))
+
+
+@router.callback_query(StateFilter(PartnerImport.confirm), F.data == "partner_import_confirm")
+async def confirm_partner_import(query, state: FSMContext, pool):
+    await query.answer()
+    if await authorized(query, pool) != "admin":
+        return
+    rows = (await state.get_data())["partner_import_rows"]
+    count = await apply_import(pool, rows)
+    await state.clear()
+    await show_archive_screen(query.message, f"Импорт завершён. Добавлено карточек: {count}.",
+                              keyboard(("🤝 Партнёры и заметки", "partners")))
+
+
+EXPORT_STREAMS = ("Все направления", *STREAMS, "Вся команда")
+
+
+@router.callback_query(F.data.regexp(r"^(exports|export_period:[0-5]|export_make:[0-5]:(7|30|90))$"))
+async def export_meetings(query, pool):
+    role = await authorized(query, pool)
+    if role not in {"admin", "lead"}:
+        await query.answer("Выгрузка доступна администратору и тимлидам.", show_alert=True)
+        return
+    await query.answer()
+    if query.data == "exports" and role == "admin":
+        await show_archive_screen(query.message, "Выберите направление для выгрузки.", keyboard(
+            *[(stream, f"export_period:{i}") for i, stream in enumerate(EXPORT_STREAMS)],
+            ("← Мой профиль", "profile"),
+        ))
+        return
+    action, *args = query.data.split(":")
+    index = int(args[0]) if args and role == "admin" else 0
+    if action != "export_make":
+        await show_archive_screen(query.message, "За какой период выгрузить конспекты?", keyboard(
+            *[(f"Последние {days} дн.", f"export_make:{index}:{days}") for days in (7, 30, 90)],
+            ("← Назад", "exports" if role == "admin" else "profile"),
+        ))
+        return
+    if role == "lead":
+        stream = await pool.fetchval("SELECT stream FROM employees WHERE telegram_id=$1 AND active", query.from_user.id)
+        if not stream or stream == "Другое":
+            await query.message.answer("Для выгрузки нужен назначенный стрим.", reply_markup=keyboard())
+            return
+    else:
+        stream = EXPORT_STREAMS[index] if index else None
+    start = today() - dt.timedelta(days=int(args[1]) - 1)
+    streams = [stream, "Венчурные партнёры"] if stream == "Венчурный блок" else ([stream] if stream else None)
+    rows = await pool.fetch("""
+        SELECT m.partner_id,p.name AS partner_name,m.title,m.day,m.stream,m.summary,m.next_step,m.due_on
+        FROM meetings m LEFT JOIN partners p ON p.id=m.partner_id
+        WHERE m.deleted_at IS NULL AND NOT m.confidential AND m.day BETWEEN $1 AND $2
+          AND ($3::text[] IS NULL OR m.stream=ANY($3))
+        ORDER BY lower(p.name) NULLS LAST,m.partner_id,m.day DESC,m.id DESC LIMIT 1001
+    """, start, today(), streams)
+    if not rows:
+        await query.message.answer("За этот период нет встреч для выгрузки.", reply_markup=keyboard())
+        return
+    if len(rows) > 1000:
+        await query.message.answer("Слишком много встреч. Выберите меньший период.", reply_markup=keyboard())
+        return
+    content = format_export(rows)
+    if len(content) > LIMIT:
+        await query.message.answer("Выгрузка превышает 10 МБ. Выберите меньший период.", reply_markup=keyboard())
+        return
+    await query.message.answer_document(BufferedInputFile(content, filename=f"crm-meetings-{start}.md"),
+                                        caption=f"Выгрузка конспектов · {len(rows)} встреч",
+                                        reply_markup=keyboard(("К выгрузкам", "exports")))
 
 
 @router.callback_query(F.data.regexp(r"^my_steps:[0-9]{1,9}$"))
@@ -871,13 +1014,85 @@ async def open_partner_card(query, state: FSMContext, pool):
         return
     partner_id = int(query.data.split(":")[1])
     partner = await pool.fetchrow("""
-        SELECT id,name,stream,status,telegram_username,phone_number FROM partners WHERE id=$1
+        SELECT id,name,stream,status,telegram_username,phone_number FROM partners
+        WHERE id=coalesce((SELECT target_id FROM partner_merges WHERE source_id=$1),$1)
     """, partner_id)
     if not partner:
         await query.message.answer("Партнёр не найден.", reply_markup=keyboard())
         return
     await state.clear()
     await show_partner_card(query.message, pool, partner, query.from_user.id, role)
+
+
+@router.callback_query(F.data.regexp(r"^merge_partner:[0-9]{1,18}$"))
+async def begin_partner_merge(query, state: FSMContext, pool):
+    await query.answer()
+    if await authorized(query, pool) != "admin":
+        return
+    target_id = int(query.data.split(":")[1])
+    target = await pool.fetchval("SELECT name FROM partners WHERE id=$1", target_id)
+    if target is None:
+        return
+    await state.clear()
+    await state.update_data(merge_target=target_id)
+    await state.set_state(PartnerMerge.search)
+    await show_archive_screen(query.message, f"Основная карточка: {target}\nВведите название карточки-дубля.",
+                              keyboard(("← Отмена", f"partner_card:{target_id}")))
+
+
+@router.message(PartnerMerge.search, F.text)
+async def find_partner_duplicate(message, state: FSMContext, pool):
+    if await authorized(message, pool) != "admin":
+        return
+    target_id = (await state.get_data())["merge_target"]
+    rows = await pool.fetch("""
+        SELECT id,name FROM partners WHERE id<>$1 AND strpos(name_key,$2)>0 ORDER BY name LIMIT 10
+    """, target_id, " ".join(message.text.casefold().split()))
+    choices = [(row["name"][:55], f"merge_pick:{row['id']}") for row in rows]
+    choices.append(("← Отмена", f"partner_card:{target_id}"))
+    await message.answer("Выберите дубль." if rows else "Дубли не найдены. Уточните название.",
+                         reply_markup=keyboard(*choices))
+
+
+@router.callback_query(StateFilter(PartnerMerge.search), F.data.regexp(r"^merge_pick:[0-9]{1,18}$"))
+async def preview_partner_merge(query, state: FSMContext, pool):
+    await query.answer()
+    if await authorized(query, pool) != "admin":
+        return
+    target_id = (await state.get_data())["merge_target"]
+    source_id = int(query.data.split(":")[1])
+    if target_id == source_id:
+        return
+    rows = await pool.fetch("SELECT id,name FROM partners WHERE id=ANY($1::bigint[])", [source_id, target_id])
+    names = {row["id"]: row["name"] for row in rows}
+    if len(names) != 2:
+        await show_archive_screen(query.message, "Одна из карточек уже недоступна.", keyboard())
+        return
+    await state.update_data(merge_source=source_id)
+    await state.set_state(PartnerMerge.confirm)
+    await show_archive_screen(query.message,
+        f"Перенести встречи и заметки из «{names[source_id]}» в «{names[target_id]}»?\n"
+        "Название дубля останется доступно в поиске как алиас. Статус основной карточки сохранится.",
+        keyboard(("Подтвердить объединение", f"merge_confirm:{source_id}:{target_id}"),
+                 ("← Отмена", f"partner_card:{target_id}")))
+
+
+@router.callback_query(StateFilter(PartnerMerge.confirm), F.data.regexp(r"^merge_confirm:[0-9]{1,18}:[0-9]{1,18}$"))
+async def confirm_partner_merge(query, state: FSMContext, pool):
+    await query.answer()
+    if await authorized(query, pool) != "admin":
+        return
+    _, source_text, target_text = query.data.split(":")
+    source, target = int(source_text), int(target_text)
+    data = await state.get_data()
+    if (source, target) != (data.get("merge_source"), data.get("merge_target")):
+        return
+    result = await merge_partners(pool, query.from_user.id, source, target)
+    await state.clear()
+    outcomes = {"merged": "Карточки объединены.", "missing": "Карточки уже изменились. Откройте их заново.",
+                "reservation": "У карточек разные активные брони. Сначала согласуйте ответственного.",
+                "denied": "Объединение недоступно."}
+    await show_archive_screen(query.message, outcomes[result], keyboard(("🤝 К карточке", f"partner_card:{target}")))
 
 
 async def show_partner_card(message, pool, partner, user_id, role):
@@ -914,6 +1129,8 @@ async def show_partner_card(message, pool, partner, user_id, role):
     if not username and not phone:
         lines.append("Контакты пока не указаны.")
     choices = [("✏️ Контакты", f"pc:{partner_id}")]
+    if role == "admin":
+        choices.append(("Объединить с дублем", f"merge_partner:{partner_id}"))
     if await can_manage_aliases(pool, user_id, partner_id):
         choices.append(("🏷 Алиасы", f"aliases:{partner_id}"))
     if step:
@@ -1140,7 +1357,8 @@ async def begin_note(query, state: FSMContext, pool):
         await state.clear()
         await state.update_data(partner_id=partner_id)
         await state.set_state(Flow.note)
-        await query.message.answer("Отправьте текст заметки.", reply_markup=keyboard())
+        await query.message.answer("Отправьте текст заметки.", reply_markup=keyboard(
+            ("← К партнёру", f"partner_card:{partner_id}")))
 
 
 @router.message(Flow.note, F.text)
@@ -1344,6 +1562,7 @@ async def preview(message, state):
     text = "\n".join([
         "Проверьте карточку встречи", data["title"], data["day"], data["stream"],
         f"Партнёр: {data.get('partner_name') or '—'}",
+        f"Сотрудников отмечено: {len(data.get('participants', []))}",
         f"Конспект: {data['filename']}",
         f"Следующий шаг: {data.get('next_step') or '—'}",
         f"Срок: {data.get('due_on') or '—'}",
@@ -1352,8 +1571,47 @@ async def preview(message, state):
     ])
     await show_archive_screen(message, text, keyboard(
         ("✅ Сохранить", "save"), ("✏️ Изменить поле", "draft_fields"),
+        ("👥 Кто был на встрече", "draft_people:0"),
         ("🔒 Конфиденциальность", "private")))
     await state.set_state(Flow.preview)
+
+
+@router.callback_query(StateFilter(Flow.preview), F.data.regexp(r"^draft_people:[0-9]{1,6}(:[0-9]{1,18})?$"))
+async def draft_participants(query, state: FSMContext, pool):
+    await query.answer()
+    if not await authorized(query, pool):
+        return
+    _, page_text, *selected_id = query.data.split(":")
+    page = int(page_text)
+    data = await state.get_data()
+    selected = set(data.get("participants", []))
+    if selected_id:
+        employee_id = int(selected_id[0])
+        if employee_id in selected:
+            selected.remove(employee_id)
+        elif len(selected) < 30 and await pool.fetchval(
+            "SELECT 1 FROM employees WHERE telegram_id=$1 AND active", employee_id
+        ):
+            selected.add(employee_id)
+        await state.update_data(participants=sorted(selected))
+    rows = await pool.fetch("""
+        SELECT telegram_id,display_name,role FROM employees WHERE active
+        ORDER BY (telegram_id=$1) DESC,display_name,telegram_id LIMIT 11 OFFSET $2
+    """, query.from_user.id, page * 10)
+    choices = []
+    for row in rows[:10]:
+        employee_id = row["telegram_id"]
+        name = ("Я" if employee_id == query.from_user.id else
+                row["display_name"] or ROLE_NAMES[row["role"]])
+        prefix = "✅" if employee_id in selected else "☐"
+        choices.append((f"{prefix} {name[:40]}", f"draft_people:{page}:{employee_id}"))
+    if page:
+        choices.append(("← Предыдущая", f"draft_people:{page - 1}"))
+    if len(rows) > 10:
+        choices.append(("Следующая →", f"draft_people:{page + 1}"))
+    choices.append(("Готово · к карточке", "draft_back:preview"))
+    await show_archive_screen(query.message, f"👥 Кто был на встрече?\nВыбрано сотрудников: {len(selected)}.",
+                              keyboard(*choices))
 
 
 @router.callback_query(StateFilter(Flow.preview), F.data.in_({"private", "retitle"}))
@@ -1469,6 +1727,12 @@ async def save(query, state: FSMContext, pool, bot: Bot, admin):
         if meeting_id:
             await conn.execute("INSERT INTO attachments(meeting_id,filename,content) VALUES($1,$2,$3)",
                                meeting_id, data["filename"], content)
+            if data.get("participants"):
+                await conn.execute("""
+                    INSERT INTO meeting_participants(meeting_id,employee_id)
+                    SELECT $1, telegram_id FROM employees WHERE active AND telegram_id=ANY($2::bigint[])
+                    ON CONFLICT DO NOTHING
+                """, meeting_id, data["participants"])
             if data.get("partner_id"):
                 await conn.execute("""
                     UPDATE partners SET last_contact_at=GREATEST(last_contact_at,$1),status=COALESCE($2,status)
@@ -1480,13 +1744,19 @@ async def save(query, state: FSMContext, pool, bot: Bot, admin):
             await query.message.answer("Встреча уже сохранена.", reply_markup=keyboard(("Открыть", f"m:{meeting_id}")))
             return
     await state.clear()
-    if query.from_user.id != admin:
+    recipients = {admin}
+    if not data.get("confidential") and data["stream"] != "Вся команда":
+        leads = await pool.fetch("SELECT telegram_id FROM employees WHERE active AND role='lead' AND stream=$1",
+                                 data["stream"])
+        recipients.update(row["telegram_id"] for row in leads)
+    for recipient in recipients - {query.from_user.id}:
         try:
-            await bot.send_document(admin, BufferedInputFile(content, filename=data["filename"]),
+            await bot.send_document(recipient, BufferedInputFile(content, filename=data["filename"]),
                                     caption=f"Встреча: {data.get('partner_name') or data['stream']} — {day} — {query.from_user.full_name}\n{data['title']}\n{text[:250]}\nСледующий шаг: {(data.get('next_step') or '—')[:160]}",
                                     reply_markup=keyboard(("Открыть", f"m:{meeting_id}")))
         except TelegramAPIError:
-            await query.message.answer("Встреча сохранена. Уведомление руководителю не доставлено.")
+            if recipient == admin:
+                await query.message.answer("Встреча сохранена. Уведомление руководителю не доставлено.")
     await query.message.answer("Встреча сохранена.", reply_markup=keyboard(("Открыть", f"m:{meeting_id}")))
 
 
@@ -1608,6 +1878,14 @@ async def open_meeting(query, pool):
             details.append(f"Срок: {row['due_on']:%d.%m.%Y}")
         if row["confidential"]:
             details.append("🔒 Конфиденциально")
+        participants = await pool.fetch("""
+            SELECT e.display_name, e.role FROM meeting_participants mp
+            JOIN employees e ON e.telegram_id=mp.employee_id WHERE mp.meeting_id=$1
+            ORDER BY e.display_name,e.telegram_id
+        """, meeting_id)
+        if participants:
+            names = ", ".join(p["display_name"] or ROLE_NAMES[p["role"]] for p in participants)
+            details.insert(2, f"Участники: {names[:220]}")
         await query.message.answer_document(BufferedInputFile(row["content"], filename=row["filename"]),
                                             caption="\n".join(details)[:900], reply_markup=keyboard(*choices))
     else:
@@ -1818,7 +2096,7 @@ async def main():
         await seed_onboarding_materials(pool, admin, Path("/legacy/team-materials"))
         async with Bot(os.environ["BOT_TOKEN"]) as bot:
             ready.touch()
-            task = asyncio.create_task(reminders(bot, pool))
+            task = asyncio.create_task(reminders(bot, pool, admin))
             try:
                 await dispatcher.start_polling(bot, pool=pool, admin=admin, close_bot_session=False,
                                                reservation_days=int(os.environ.get("RESERVATION_DAYS", "14")))
