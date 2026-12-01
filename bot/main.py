@@ -1008,9 +1008,9 @@ async def store_meeting_edit(message, state, pool, user_id, role, meeting_id, fi
         "title": "title=$4",
         "day": "day=$4",
         "partner": "partner_id=$4, stream=COALESCE((SELECT stream FROM partners WHERE id=$4), stream)",
-        "next_step": "next_step=$4, due_on=CASE WHEN $4 IS NULL THEN NULL ELSE due_on END, "
-                     "reminded_at=CASE WHEN next_step IS DISTINCT FROM $4 THEN NULL ELSE reminded_at END",
-        "due_on": "due_on=$4, reminded_at=CASE WHEN due_on IS DISTINCT FROM $4 THEN NULL ELSE reminded_at END",
+        "next_step": "next_step=$4::text, due_on=CASE WHEN $4::text IS NULL THEN NULL ELSE due_on END, "
+                     "reminded_at=CASE WHEN next_step IS DISTINCT FROM $4::text THEN NULL ELSE reminded_at END",
+        "due_on": "due_on=$4::date, reminded_at=CASE WHEN due_on IS DISTINCT FROM $4::date THEN NULL ELSE reminded_at END",
     }
     async with pool.acquire() as conn, conn.transaction():
         old = await conn.fetchrow("""
