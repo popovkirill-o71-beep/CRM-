@@ -22,6 +22,7 @@ from pypdf.errors import PdfReadError
 from bot.storage import extract_text, import_legacy, open_database
 from bot.reporting import format_export
 from bot.ai_summary import MAX_INPUT, ai_enabled, summarize
+from bot.helpdesk import BY_ID, MAX_QUESTION, TOPICS, find_topics, qwen_answer
 from bot.partner_import import apply_import, merge_partners, prepare_import, table_rows
 from worker.reminders import reminders, weekly_report
 
@@ -90,6 +91,12 @@ class AIDraft(StatesGroup):
     confirm = State()
 
 
+class HelpDesk(StatesGroup):
+    question = State()
+
+
+HELP_MODEL_SLOT = asyncio.Lock()
+
 
 ROLE_NAMES = {"admin": "Администратор", "lead": "Тимлид", "member": "Участник"}
 
@@ -121,6 +128,7 @@ async def send_home(send):
         ("📎 Материалы команды", "materials:0"),
         ("✅ Мои следующие шаги", "my_steps:0"),
         ("💬 Обратная связь", "feedback"),
+        ("❓ Помощь по боту", "helpdesk"),
         ("👤 Мой профиль", "profile"),
     ]
     if RESERVATIONS_ENABLED:
@@ -136,9 +144,70 @@ async def send_home(send):
         "🔎 Найти встречу — введи слово из темы или конспекта, если не помнишь дату.\n\n"
         "✅ Мои следующие шаги — посмотри свои сроки, отметь выполненное или отложи задачу.\n\n"
         "💬 Обратная связь — сообщи об ошибке или предложи улучшение.\n\n"
+        "❓ Помощь по боту — задай вопрос о работе CRM или открой инструкцию.\n\n"
         "👤 Мой профиль — проверь свою роль и направление.",
         reply_markup=keyboard(*choices),
     )
+
+
+@router.callback_query(F.data == "helpdesk")
+async def open_helpdesk(query, state: FSMContext, pool):
+    await query.answer()
+    if not await authorized(query, pool):
+        return
+    await state.clear()
+    await state.set_state(HelpDesk.question)
+    await show_archive_screen(query.message,
+        "❓ Помощь по боту\nНапиши вопрос о работе CRM. Например: «Как изменить дату встречи?»\n"
+        "Для вопроса о кнопках и функциях не нужны сведения о партнёрах или конспекты.",
+        keyboard(("📚 Все темы справки", "help_topics"), ("📝 Чек-лист конспекта", "help_topic:coaching")))
+
+
+@router.callback_query(F.data == "help_topics")
+async def help_topics(query, pool):
+    await query.answer()
+    if await authorized(query, pool):
+        await show_archive_screen(query.message, "📚 Темы справки", keyboard(
+            *[(topic["title"], f"help_topic:{topic['id']}") for topic in TOPICS],
+            ("← Задать вопрос", "helpdesk")))
+
+
+@router.callback_query(F.data.regexp(r"^help_topic:[a-z]{1,24}$"))
+async def help_topic(query, pool):
+    await query.answer()
+    if not await authorized(query, pool):
+        return
+    topic = BY_ID.get(query.data.split(":")[1])
+    if topic:
+        await show_archive_screen(query.message, f"{topic['title']}\n\n{topic['text']}", keyboard(
+            ("← Все темы", "help_topics"), ("Задать вопрос", "helpdesk")))
+
+
+@router.message(HelpDesk.question, F.text, ~F.text.startswith("/"))
+async def answer_help_question(message, pool):
+    if not await authorized(message, pool):
+        return
+    question = message.text.strip()
+    if not 1 <= len(question) <= MAX_QUESTION:
+        await message.answer(f"Напиши вопрос длиной до {MAX_QUESTION} символов.",
+                             reply_markup=keyboard(("Все темы", "help_topics")))
+        return
+    topics = find_topics(question)
+    if not topics:
+        await message.answer("В справке пока нет ответа. Попробуй назвать кнопку или опиши, что хочешь сделать.",
+                             reply_markup=keyboard(("Все темы", "help_topics"), ("Обратная связь", "feedback")))
+        return
+    answer = None
+    if not HELP_MODEL_SLOT.locked():
+        async with HELP_MODEL_SLOT:
+            answer = await asyncio.to_thread(qwen_answer, question, topics)
+    if answer:
+        text = f"Ответ Qwen по справке\n\n{answer}"
+    else:
+        text = "\n\n".join(f"{topic['title']}\n{topic['text']}" for topic in topics[:2])
+    await message.answer(text, reply_markup=keyboard(
+        *[(topic["title"], f"help_topic:{topic['id']}") for topic in topics],
+        ("← К помощи", "helpdesk")))
 
 
 @router.message(CommandStart())
