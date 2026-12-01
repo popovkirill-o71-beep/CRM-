@@ -33,6 +33,7 @@ STREAMS = ("Инфопартнёры", "Венчурный блок", "Бизн�
 REGISTRATION_STREAMS = (*STREAMS, "Другое")
 LIMIT = 10 * 1024 * 1024
 RESERVATIONS_ENABLED = os.getenv("RESERVATIONS_ENABLED", "").lower() == "true"
+RESERVE_UPLOADS_ENABLED = os.getenv("RESERVE_UPLOADS_ENABLED", "").lower() == "true"
 
 
 class Flow(StatesGroup):
@@ -134,6 +135,8 @@ async def send_home(send):
     ]
     if RESERVATIONS_ENABLED:
         choices.append(("✋ Хочу написать", "reserve"))
+    if RESERVE_UPLOADS_ENABLED:
+        choices.append(("📥 Резервные конспекты", "reserve_uploads:0"))
     await send(
         "Привет! Здесь команда хранит конспекты, договорённости и историю работы с партнёрами.\n\n"
         "📎 Материалы команды — скачай презентацию и памятку о работе с партнёрами. Начни здесь, если ты новичок.\n\n"
@@ -1093,10 +1096,14 @@ async def begin(query, state: FSMContext, pool):
         return
     await state.clear()
     await state.update_data(mode=query.data)
-    if query.data == "search":
+    await begin_mode(query, state, pool, query.data)
+
+
+async def begin_mode(query, state, pool, mode):
+    if mode == "search":
         await state.set_state(Flow.search)
         await show_archive_screen(query.message, "Введите слово из темы или конспекта.", keyboard())
-    elif query.data == "team":
+    elif mode == "team":
         await choose_stream(query.message, state, internal=True)
     else:
         await state.set_state(Flow.partner)
@@ -1110,6 +1117,53 @@ async def begin(query, state: FSMContext, pool):
         await show_archive_screen(query.message,
             "Введите название партнёра, Telegram или телефон. Можно выбрать из недавних.",
             keyboard(*choices, ("➕ Новый партнёр", "new")))
+
+
+@router.callback_query(F.data.regexp(r"^reserve_uploads:[0-9]{1,6}$"))
+async def reserve_uploads(query, pool):
+    await query.answer()
+    if not RESERVE_UPLOADS_ENABLED or not await authorized(query, pool):
+        return
+    page = int(query.data.split(":")[1])
+    rows = await pool.fetch("""
+        SELECT id,filename,title FROM reserve_uploads WHERE author_id=$1 AND meeting_id IS NULL
+        ORDER BY id DESC LIMIT 11 OFFSET $2
+    """, query.from_user.id, page * 10)
+    choices = [((row["title"] or row["filename"])[:54], f"reserve_pick:{row['id']}") for row in rows[:10]]
+    if page:
+        choices.append(("← Предыдущая", f"reserve_uploads:{page - 1}"))
+    if len(rows) > 10:
+        choices.append(("Следующая →", f"reserve_uploads:{page + 1}"))
+    await show_archive_screen(query.message,
+        "📥 Выберите конспект из резерва." if rows else "На этой странице нет резервных конспектов.",
+        keyboard(*choices))
+
+
+@router.callback_query(F.data.regexp(r"^reserve_pick:[0-9]{1,18}(?::(?:meeting|team))?$"))
+async def reserve_pick(query, state: FSMContext, pool):
+    await query.answer()
+    if not RESERVE_UPLOADS_ENABLED or not await authorized(query, pool):
+        return
+    _, upload_id, *choice = query.data.split(":")
+    row = await pool.fetchrow("""
+        SELECT id,source_key,filename,title FROM reserve_uploads
+        WHERE id=$1 AND author_id=$2 AND meeting_id IS NULL
+    """, int(upload_id), query.from_user.id)
+    if row is None:
+        await query.message.answer("Этот резервный конспект больше не доступен.")
+        return
+    if not choice:
+        await show_archive_screen(query.message, f"{row['filename']}\nКак сохранить конспект?", keyboard(
+            ("Встреча с партнёром", f"reserve_pick:{upload_id}:meeting"),
+            ("Обсуждение команды", f"reserve_pick:{upload_id}:team"),
+            ("← К конспектам", "reserve_uploads:0")))
+        return
+    mode = choice[0]
+    await state.clear()
+    await state.update_data(mode=mode, reserve_upload_id=row["id"], reserve_use_original=True,
+                            confidential=True, source_key=row["source_key"], title=row["title"],
+                            filename=row["filename"], file_id=None, summary="")
+    await begin_mode(query, state, pool, mode)
 
 
 @router.message(Flow.partner, F.text)
@@ -1682,8 +1736,14 @@ async def summary_prompt(message, state):
 @router.callback_query(StateFilter(Flow.summary), F.data == "draft_keep_summary")
 async def keep_summary(query, state: FSMContext, pool):
     await query.answer()
-    if await authorized(query, pool) and (await state.get_data()).get("filename"):
-        await after_draft_field(query.message, state, title_prompt)
+    if not await authorized(query, pool):
+        return
+    data = await state.get_data()
+    if not data.get("filename"):
+        return
+    if not data.get("title"):
+        await state.update_data(title=f"{data.get('partner_name') or data['stream']} — {data['day']}")
+    await after_draft_field(query.message, state, title_prompt)
 
 
 @router.message(Flow.summary, F.text | F.document)
@@ -1704,7 +1764,10 @@ async def summary(message, state: FSMContext, pool):
         await state.update_data(filename="summary.md", file_id=None, summary=message.text)
     data = await state.get_data()
     title = data.get("title") or f"{data.get('partner_name') or data['stream']} — {data['day']}"
-    await state.update_data(title=title, source_key=f"telegram:{message.chat.id}:{message.message_id}")
+    if data.get("reserve_upload_id"):
+        await state.update_data(title=title, reserve_use_original=False)
+    else:
+        await state.update_data(title=title, source_key=f"telegram:{message.chat.id}:{message.message_id}")
     await after_draft_field(message, state, title_prompt)
 
 
@@ -1958,13 +2021,21 @@ async def draft_navigation(query, state: FSMContext, pool):
     await prompts[field](query.message, state)
 
 
-async def read_draft(bot, data):
-    if not data.get("file_id"):
+async def read_draft(bot, data, pool, author):
+    if data.get("reserve_use_original"):
+        content = await pool.fetchval("""
+            SELECT content FROM reserve_uploads
+            WHERE id=$1 AND author_id=$2 AND source_key=$3 AND meeting_id IS NULL
+        """, data["reserve_upload_id"], author, data["source_key"])
+        if content is None:
+            raise ValueError("Reserve attachment is unavailable")
+    elif data.get("file_id"):
+        file = await bot.get_file(data["file_id"])
+        buffer = await bot.download_file(file.file_path, destination=io.BytesIO())
+        content = buffer.getvalue()
+    else:
         text = data["summary"]
         return text, text.encode()
-    file = await bot.get_file(data["file_id"])
-    buffer = await bot.download_file(file.file_path, destination=io.BytesIO())
-    content = buffer.getvalue()
     text = await asyncio.to_thread(extract_text, data["filename"], content)
     return text, content
 
@@ -1976,7 +2047,7 @@ async def draft_review(query, state: FSMContext, pool, bot: Bot):
         return
     data = await state.get_data()
     try:
-        text, _ = await read_draft(bot, data)
+        text, _ = await read_draft(bot, data, pool, query.from_user.id)
     except (TelegramAPIError, ValueError, OSError, KeyError, BadZipFile, ParseError, PdfReadError):
         await query.message.answer("Конспект не удалось прочитать. Вернитесь к карточке и проверьте файл.")
         return
@@ -1995,13 +2066,20 @@ async def save(query, state: FSMContext, pool, bot: Bot, admin):
         return
     data = await state.get_data()
     try:
-        text, content = await read_draft(bot, data)
+        text, content = await read_draft(bot, data, pool, query.from_user.id)
     except (TelegramAPIError, ValueError, OSError, KeyError, BadZipFile, ParseError, PdfReadError):
         await query.message.answer("Конспект не удалось обработать. Проверьте формат файла или попробуйте ещё раз.")
         return
     day = dt.date.fromisoformat(data["day"])
     due = dt.date.fromisoformat(data["due_on"]) if data.get("due_on") else None
     async with pool.acquire() as conn, conn.transaction():
+        if data.get("reserve_upload_id") and not await conn.fetchval("""
+            SELECT 1 FROM reserve_uploads WHERE id=$1 AND author_id=$2 AND source_key=$3 AND meeting_id IS NULL
+            FOR UPDATE
+        """, data["reserve_upload_id"], query.from_user.id, data["source_key"]):
+            await state.clear()
+            await query.message.answer("Этот резервный конспект уже обработан.", reply_markup=keyboard())
+            return
         meeting_id = await conn.fetchval("""
             INSERT INTO meetings(partner_id,title,stream,day,author_id,confidential,summary,next_step,due_on,source_key)
             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
@@ -2011,6 +2089,9 @@ async def save(query, state: FSMContext, pool, bot: Bot, admin):
         if meeting_id:
             await conn.execute("INSERT INTO attachments(meeting_id,filename,content) VALUES($1,$2,$3)",
                                meeting_id, data["filename"], content)
+            if data.get("reserve_upload_id"):
+                await conn.execute("UPDATE reserve_uploads SET meeting_id=$1,content=NULL WHERE id=$2",
+                                   meeting_id, data["reserve_upload_id"])
             if data.get("participants"):
                 await conn.execute("""
                     INSERT INTO meeting_participants(meeting_id,employee_id)
