@@ -59,6 +59,10 @@ class MeetingEdit(StatesGroup):
     value = State()
 
 
+class Feedback(StatesGroup):
+    description = State()
+
+
 
 ROLE_NAMES = {"admin": "Администратор", "lead": "Тимлид", "member": "Участник"}
 
@@ -85,6 +89,8 @@ async def send_home(send):
         ("💬 Обсуждение команды", "team"),
         ("📂 Все встречи", "archive:0"),
         ("📎 Материалы команды", "materials:0"),
+        ("✅ Мои следующие шаги", "my_steps:0"),
+        ("💬 Обратная связь", "feedback"),
         ("👤 Мой профиль", "profile"),
     ]
     if RESERVATIONS_ENABLED:
@@ -98,6 +104,8 @@ async def send_home(send):
         "🤝 Партнёры и заметки — посмотри, о чём уже договорились с партнёром, или добавь заметку.\n\n"
         "📂 Все встречи — открой архив и скачай нужный конспект.\n\n"
         "🔎 Найти встречу — введи слово из темы или конспекта, если не помнишь дату.\n\n"
+        "✅ Мои следующие шаги — посмотри свои сроки, отметь выполненное или отложи задачу.\n\n"
+        "💬 Обратная связь — сообщи об ошибке или предложи улучшение.\n\n"
         "👤 Мой профиль — проверь свою роль и направление.",
         reply_markup=keyboard(*choices),
     )
@@ -285,11 +293,267 @@ async def profile(query, pool):
     if not role:
         return
     row = await pool.fetchrow("SELECT display_name,stream,team_role FROM employees WHERE telegram_id=$1", query.from_user.id)
-    choices = (("📋 Заявки на доступ", "access_requests"),
-               ("👥 Сотрудники", "employees:0")) if role == "admin" else ()
+    choices = (("📋 Заявки на доступ", "access_requests"), ("👥 Сотрудники", "employees:0"),
+               ("💬 Очередь обратной связи", "fb_queue:pending:0")) if role == "admin" else ()
     name = row["display_name"] or query.from_user.full_name
     await query.message.answer(f"{name}\nРоль: {row['team_role'] or ROLE_NAMES[role]}\nНаправление: {row['stream'] or '—'}\nСтатус: доступ открыт",
                                reply_markup=keyboard(*choices))
+
+
+@router.callback_query(F.data.regexp(r"^my_steps:[0-9]{1,9}$"))
+async def my_steps(query, pool):
+    await query.answer()
+    if not await authorized(query, pool):
+        return
+    page = int(query.data.split(":")[1])
+    rows = await pool.fetch("""
+        SELECT id,title,next_step,due_on FROM meetings
+        WHERE author_id=$1 AND deleted_at IS NULL AND completed_at IS NULL
+          AND NULLIF(btrim(next_step), '') IS NOT NULL
+        ORDER BY due_on NULLS LAST, day DESC, id DESC LIMIT 9 OFFSET $2
+    """, query.from_user.id, page * 8)
+    lines = ["✅ Мои следующие шаги"]
+    choices = []
+    for index, row in enumerate(rows[:8], 1):
+        due = row["due_on"]
+        when = f"{due:%d.%m.%Y}" if due else "без срока"
+        if due and due < today():
+            when += " · просрочено"
+        lines.append(f"{index}. {row['next_step'][:110]} · {when}")
+        choices.append((f"{index}. {row['title'][:40]}", f"task:{row['id']}"))
+    if page:
+        choices.append(("← Предыдущая", f"my_steps:{page - 1}"))
+    if len(rows) > 8:
+        choices.append(("Следующая →", f"my_steps:{page + 1}"))
+    if not rows:
+        lines.append("Открытых шагов на этой странице нет.")
+    await show_archive_screen(query.message, "\n".join(lines), keyboard(*choices))
+
+
+@router.callback_query(F.data.regexp(r"^task:[0-9]{1,18}$"))
+async def open_step(query, pool):
+    await query.answer()
+    if not await authorized(query, pool):
+        return
+    meeting_id = int(query.data.split(":")[1])
+    row = await pool.fetchrow("""
+        SELECT title,next_step,due_on FROM meetings
+        WHERE id=$1 AND author_id=$2 AND deleted_at IS NULL AND completed_at IS NULL
+          AND NULLIF(btrim(next_step), '') IS NOT NULL
+    """, meeting_id, query.from_user.id)
+    choices = [("← К моим шагам", "my_steps:0")]
+    if row is None:
+        await show_archive_screen(query.message, "Этот шаг больше не открыт.", keyboard(*choices))
+        return
+    due = f"{row['due_on']:%d.%m.%Y}" if row["due_on"] else "без срока"
+    revision = f"{row['due_on']:%Y%m%d}" if row["due_on"] else "0"
+    choices[:0] = [
+        ("✅ Сделано", f"task_done:{meeting_id}"),
+        ("⏰ Отложить на день", f"task_delay:{meeting_id}:1:{revision}"),
+        ("⏰ Отложить на 3 дня", f"task_delay:{meeting_id}:3:{revision}"),
+        ("⏰ Отложить на неделю", f"task_delay:{meeting_id}:7:{revision}"),
+        ("📄 Открыть встречу", f"m:{meeting_id}"),
+    ]
+    await show_archive_screen(query.message, f"{row['title']}\n\n{row['next_step']}\nСрок: {due}", keyboard(*choices))
+
+
+@router.callback_query(F.data.regexp(r"^(task_done:[0-9]{1,18}|task_delay:[0-9]{1,18}:[137]:(0|[0-9]{8}))$"))
+async def update_step(query, pool):
+    if not await authorized(query, pool):
+        await query.answer()
+        return
+    action, raw_id, *delay = query.data.split(":")
+    previous_due = None
+    if delay and delay[1] != "0":
+        try:
+            previous_due = dt.datetime.strptime(delay[1], "%Y%m%d").date()
+        except ValueError:
+            await query.answer("Откройте шаг заново.")
+            return
+    changed = await change_followup(
+        pool, int(raw_id), query.from_user.id, int(delay[0]) if delay else None, previous_due)
+    await query.answer()
+    if changed is None:
+        text = "Шаг уже изменился или закрыт. Откройте список ещё раз."
+    elif action == "task_done":
+        text = "✅ Шаг отмечен выполненным."
+    else:
+        text = f"⏰ Новый срок: {changed['due_on']:%d.%m.%Y}."
+    await show_archive_screen(query.message, text, keyboard(("← К моим шагам", "my_steps:0")))
+
+
+async def change_followup(pool, meeting_id, user_id, delay_days=None, previous_due=None):
+    if delay_days is None:
+        return await pool.fetchrow("""
+            UPDATE meetings SET completed_at=now()
+            WHERE id=$1 AND author_id=$2 AND deleted_at IS NULL AND completed_at IS NULL
+              AND NULLIF(btrim(next_step), '') IS NOT NULL RETURNING due_on
+        """, meeting_id, user_id)
+    return await pool.fetchrow("""
+        UPDATE meetings SET due_on=GREATEST(due_on, $3::date) + $4::integer, reminded_at=NULL
+        WHERE id=$1 AND author_id=$2 AND deleted_at IS NULL AND completed_at IS NULL
+          AND due_on IS NOT DISTINCT FROM $5::date
+          AND NULLIF(btrim(next_step), '') IS NOT NULL RETURNING due_on
+    """, meeting_id, user_id, today(), delay_days, previous_due)
+
+
+FEEDBACK_KINDS = {"bug": "Ошибка", "idea": "Улучшение"}
+FEEDBACK_STATUSES = {"pending": "На рассмотрении", "approved": "Одобрено", "rejected": "Отклонено",
+                     "working": "В работе", "done": "Готово"}
+
+
+@router.callback_query(F.data == "feedback")
+async def feedback_menu(query, state: FSMContext, pool):
+    await query.answer()
+    if not await authorized(query, pool):
+        return
+    await state.clear()
+    await show_archive_screen(query.message, "💬 Обратная связь\nЧто хотите сообщить?", keyboard(
+        ("🐞 Сообщить об ошибке", "fb_new:bug"), ("💡 Предложить улучшение", "fb_new:idea"),
+        ("Мои обращения", "fb_mine:0")))
+
+
+@router.callback_query(F.data.in_({"fb_new:bug", "fb_new:idea"}))
+async def feedback_begin(query, state: FSMContext, pool):
+    await query.answer()
+    if not await authorized(query, pool):
+        return
+    kind = query.data.split(":")[1]
+    await state.clear()
+    await state.set_state(Feedback.description)
+    await state.update_data(feedback_kind=kind)
+    prompt = ("Опишите, что сделали, что ожидали и что произошло." if kind == "bug"
+              else "Опишите, что изменить и как это поможет в работе.")
+    await show_archive_screen(query.message, prompt + "\nДо 2 000 символов одним сообщением.",
+                              keyboard(("← Отмена", "feedback")))
+
+
+@router.message(Feedback.description, F.text)
+async def feedback_submit(message, state: FSMContext, pool, bot: Bot, admin):
+    if not await authorized(message, pool):
+        return
+    description = message.text.strip()
+    if not 5 <= len(description) <= 2000:
+        await message.answer("Опишите обращение одним сообщением длиной от 5 до 2 000 символов.")
+        return
+    kind = (await state.get_data())["feedback_kind"]
+    row = await pool.fetchrow("""
+        INSERT INTO product_feedback(author_id,telegram_message_id,kind,description)
+        VALUES ($1,$2,$3,$4) ON CONFLICT (author_id,telegram_message_id) DO NOTHING RETURNING id
+    """, message.from_user.id, message.message_id, kind, description)
+    await state.clear()
+    if row is None:
+        await message.answer("Обращение уже отправлено.", reply_markup=keyboard(("Мои обращения", "fb_mine:0")))
+        return
+    feedback_id = row["id"]
+    await message.answer(f"Обращение №{feedback_id} отправлено на рассмотрение.",
+                         reply_markup=keyboard(("Мои обращения", "fb_mine:0")))
+    with suppress(TelegramAPIError):
+        await bot.send_message(admin, f"💬 Обращение №{feedback_id} · {FEEDBACK_KINDS[kind]}\n"
+                               f"От: {message.from_user.full_name}\n\n{description}",
+                               reply_markup=keyboard(("Рассмотреть", f"fb_review:{feedback_id}")))
+
+
+@router.callback_query(F.data.regexp(r"^fb_mine:[0-9]{1,9}$"))
+async def feedback_mine(query, pool):
+    await query.answer()
+    if not await authorized(query, pool):
+        return
+    page = int(query.data.split(":")[1])
+    rows = await pool.fetch("""
+        SELECT id,kind,description,status FROM product_feedback
+        WHERE author_id=$1 ORDER BY id DESC LIMIT 9 OFFSET $2
+    """, query.from_user.id, page * 8)
+    lines = ["Мои обращения"]
+    for row in rows[:8]:
+        lines.append(f"№{row['id']} · {FEEDBACK_KINDS[row['kind']]} · {FEEDBACK_STATUSES[row['status']]}\n{row['description'][:180]}")
+    if not rows:
+        lines.append("На этой странице обращений нет.")
+    choices = [("← Обратная связь", "feedback")]
+    if page:
+        choices.insert(0, ("← Предыдущая", f"fb_mine:{page - 1}"))
+    if len(rows) > 8:
+        choices.insert(0, ("Следующая →", f"fb_mine:{page + 1}"))
+    await show_archive_screen(query.message, "\n\n".join(lines), keyboard(*choices))
+
+
+@router.callback_query(F.data.regexp(r"^fb_queue:(pending|approved|rejected|working|done):[0-9]{1,9}$"))
+async def feedback_queue(query, pool):
+    await query.answer()
+    if await authorized(query, pool) != "admin":
+        return
+    _, status, raw_page = query.data.split(":")
+    page = int(raw_page)
+    rows = await pool.fetch("""
+        SELECT id,kind,description FROM product_feedback
+        WHERE status=$1 ORDER BY id LIMIT 9 OFFSET $2
+    """, status, page * 8)
+    choices = [(f"№{row['id']} · {FEEDBACK_KINDS[row['kind']]} · {row['description'][:30]}", f"fb_review:{row['id']}")
+               for row in rows[:8]]
+    if page:
+        choices.append(("← Предыдущая", f"fb_queue:{status}:{page - 1}"))
+    if len(rows) > 8:
+        choices.append(("Следующая →", f"fb_queue:{status}:{page + 1}"))
+    choices.extend((label, f"fb_queue:{key}:0") for key, label in FEEDBACK_STATUSES.items() if key != status)
+    text = f"💬 Обратная связь · {FEEDBACK_STATUSES[status]}"
+    if not rows:
+        text += "\nНа этой странице обращений нет."
+    await show_archive_screen(query.message, text, keyboard(*choices))
+
+
+async def show_feedback_review(message, pool, feedback_id):
+    row = await pool.fetchrow("""
+        SELECT f.*,e.display_name FROM product_feedback f
+        JOIN employees e ON e.telegram_id=f.author_id WHERE f.id=$1
+    """, feedback_id)
+    if row is None:
+        await show_archive_screen(message, "Обращение не найдено.", keyboard(("← К очереди", "fb_queue:pending:0")))
+        return
+    status = row["status"]
+    actions = {
+        "pending": (("✅ Одобрить", "approved"), ("Отклонить", "rejected")),
+        "approved": (("Взять в работу", "working"),),
+        "working": (("Отметить готовым", "done"),),
+    }
+    choices = [(label, f"fb_set:{feedback_id}:{target}") for label, target in actions.get(status, ())]
+    choices.append(("← К очереди", f"fb_queue:{status}:0"))
+    await show_archive_screen(message, f"Обращение №{feedback_id} · {FEEDBACK_KINDS[row['kind']]}\n"
+                              f"Автор: {row['display_name'] or row['author_id']}\n"
+                              f"Статус: {FEEDBACK_STATUSES[status]}\n\n{row['description']}", keyboard(*choices))
+
+
+@router.callback_query(F.data.regexp(r"^fb_review:[0-9]{1,18}$"))
+async def feedback_review(query, pool):
+    await query.answer()
+    if await authorized(query, pool) == "admin":
+        await show_feedback_review(query.message, pool, int(query.data.split(":")[1]))
+
+
+@router.callback_query(F.data.regexp(r"^fb_set:[0-9]{1,18}:(approved|rejected|working|done)$"))
+async def feedback_decide(query, pool, bot: Bot):
+    if await authorized(query, pool) != "admin":
+        await query.answer()
+        return
+    _, raw_id, status = query.data.split(":")
+    feedback_id = int(raw_id)
+    row = await change_feedback_status(pool, feedback_id, status, query.from_user.id)
+    await query.answer("Статус обновлён." if row else "Обращение уже обработано.")
+    await show_feedback_review(query.message, pool, feedback_id)
+    if row and status in {"approved", "rejected", "done"}:
+        with suppress(TelegramAPIError):
+            await bot.send_message(row["author_id"], f"Обращение №{feedback_id}: {FEEDBACK_STATUSES[status]}.")
+
+
+async def change_feedback_status(pool, feedback_id, status, admin_id):
+    previous = {"approved": "pending", "rejected": "pending", "working": "approved", "done": "working"}[status]
+    return await pool.fetchrow("""
+        UPDATE product_feedback SET status=$2,
+            decided_by=CASE WHEN status='pending' THEN $4 ELSE decided_by END,
+            decided_at=CASE WHEN status='pending' THEN now() ELSE decided_at END
+        WHERE id=$1 AND status=$3 AND EXISTS (
+            SELECT 1 FROM employees WHERE telegram_id=$4 AND role='admin' AND active
+        ) RETURNING author_id
+    """, feedback_id, status, previous, admin_id)
 
 
 @router.callback_query(F.data.regexp(r"^employees:[0-9]{1,9}$"))
@@ -603,6 +867,7 @@ async def show_partner_card(message, pool, partner, user_id, role):
     step = await pool.fetchrow("""
         SELECT id,next_step,due_on FROM meetings WHERE partner_id=$1 AND deleted_at IS NULL
           AND (NOT confidential OR author_id=$2 OR $3) AND NULLIF(btrim(next_step), '') IS NOT NULL
+          AND completed_at IS NULL
         ORDER BY due_on NULLS LAST, day DESC, id DESC LIMIT 1
     """, *access)
     notes = await pool.fetch("""
@@ -1243,7 +1508,8 @@ async def store_meeting_edit(message, state, pool, user_id, role, meeting_id, fi
         "day": "day=$4",
         "partner": "partner_id=$4, stream=COALESCE((SELECT stream FROM partners WHERE id=$4), stream)",
         "next_step": "next_step=$4::text, due_on=CASE WHEN $4::text IS NULL THEN NULL ELSE due_on END, "
-                     "reminded_at=CASE WHEN next_step IS DISTINCT FROM $4::text THEN NULL ELSE reminded_at END",
+                     "reminded_at=CASE WHEN next_step IS DISTINCT FROM $4::text THEN NULL ELSE reminded_at END, "
+                     "completed_at=CASE WHEN next_step IS DISTINCT FROM $4::text THEN NULL ELSE completed_at END",
         "due_on": "due_on=$4::date, reminded_at=CASE WHEN due_on IS DISTINCT FROM $4::date THEN NULL ELSE reminded_at END",
     }
     async with pool.acquire() as conn, conn.transaction():
