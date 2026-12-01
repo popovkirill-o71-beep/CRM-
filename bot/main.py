@@ -202,7 +202,7 @@ async def answer_help_question(message, pool):
         async with HELP_MODEL_SLOT:
             answer = await asyncio.to_thread(qwen_answer, question, topics)
     if answer:
-        text = f"Ответ Qwen по справке\n\n{answer}"
+        text = f"{answer['title']}\n{answer['text']}"
     else:
         text = "\n\n".join(f"{topic['title']}\n{topic['text']}" for topic in topics[:2])
     await message.answer(text, reply_markup=keyboard(
