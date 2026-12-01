@@ -1,0 +1,14 @@
+services:
+  intake:
+    build: .
+    command: ["python", "-m", "worker.reserve_intake"]
+    env_file: .env.reserve
+    environment:
+      RESERVE_STAFF_FILE: /run/reserve/staff.txt
+    volumes:
+      - intake:/reserve
+      - ./reserve-staff.txt:/run/reserve/staff.txt:ro
+    restart: unless-stopped
+
+volumes:
+  intake:
