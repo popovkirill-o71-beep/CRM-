@@ -89,7 +89,54 @@ async def send_weekly_report(bot, pool, admin, now):
             await bot.send_message(admin, await weekly_report(conn, start, friday))
 
 
+async def send_partner_inactivity(bot, pool, now):
+    if now.hour < 10:
+        return
+    rows = await pool.fetch("""
+        WITH candidates AS (
+            SELECT p.id,p.owner_id,p.name,p.status,max(m.day) AS last_contact
+            FROM partners p
+            JOIN employees e ON e.telegram_id=p.owner_id AND e.active
+            JOIN meetings m ON m.partner_id=p.id AND m.deleted_at IS NULL
+              AND m.day <= $1 AND (NOT m.confidential OR m.author_id=p.owner_id OR e.role='admin')
+            WHERE p.status IN ('Переговоры','Активный партнёр','Пауза')
+            GROUP BY p.id
+        )
+        SELECT p.* FROM candidates p
+        WHERE p.last_contact <= $1::date - CASE p.status
+            WHEN 'Переговоры' THEN 7 WHEN 'Пауза' THEN 90 ELSE 30 END
+          AND NOT EXISTS (
+              SELECT 1 FROM partner_inactivity_notices n
+              WHERE n.partner_id=p.id AND n.owner_id=p.owner_id AND n.status=p.status
+                AND n.last_contact=p.last_contact
+          )
+        ORDER BY p.last_contact,p.id
+    """, now.date())
+    for row in rows:
+        try:
+            async with pool.acquire() as conn, conn.transaction():
+                inserted = await conn.fetchval("""
+                    INSERT INTO partner_inactivity_notices(partner_id,owner_id,status,last_contact)
+                    SELECT p.id,p.owner_id,p.status,$4
+                    FROM partners p JOIN employees e ON e.telegram_id=p.owner_id AND e.active
+                    WHERE p.id=$1 AND p.owner_id=$2 AND p.status=$3
+                      AND NOT EXISTS (
+                           SELECT 1 FROM meetings m WHERE m.partner_id=$1 AND m.deleted_at IS NULL
+                             AND m.day>$4 AND m.day <= $5
+                             AND (NOT m.confidential OR m.author_id=p.owner_id OR e.role='admin')
+                      )
+                    ON CONFLICT DO NOTHING RETURNING partner_id
+                """, row["id"], row["owner_id"], row["status"], row["last_contact"], now.date())
+                if inserted:
+                    await bot.send_message(row["owner_id"], f"📌 {row['name']} · {row['status']}\n"
+                                           f"Последняя доступная встреча: {row['last_contact']:%d.%m.%Y}. "
+                                           "Проверьте, стоит ли связаться с партнёром.")
+        except TelegramAPIError:
+            logging.warning("Не удалось напомнить о партнёре %s", row["id"])
+
+
 async def reminders(bot, pool, admin):
+    inactivity_checked = None
     while True:
         try:
             await send_due(bot, pool, dt.datetime.now(MOSCOW))
@@ -99,4 +146,11 @@ async def reminders(bot, pool, admin):
             await send_weekly_report(bot, pool, admin, dt.datetime.now(MOSCOW))
         except Exception:
             logging.exception("Ошибка отправки недельной сводки")
+        try:
+            now = dt.datetime.now(MOSCOW)
+            if now.hour >= 10 and inactivity_checked != now.date():
+                await send_partner_inactivity(bot, pool, now)
+                inactivity_checked = now.date()
+        except Exception:
+            logging.exception("Ошибка проверки партнёров без контакта")
         await asyncio.sleep(60)
