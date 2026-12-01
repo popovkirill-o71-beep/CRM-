@@ -574,21 +574,66 @@ async def partner_action(message, state, pool, partner):
     else:
         user = message.chat.id
         role = await pool.fetchval("SELECT role FROM employees WHERE telegram_id=$1", user)
-        meetings = await pool.fetch("""
-            SELECT id,title,day FROM meetings WHERE partner_id=$1 AND deleted_at IS NULL
-              AND (NOT confidential OR author_id=$2 OR $3)
-            ORDER BY day DESC,id DESC LIMIT 8
-        """, partner["id"], user, role == "admin")
-        notes = await pool.fetch("""
-            SELECT body FROM notes WHERE partner_id=$1 AND deleted_at IS NULL
-              AND (NOT confidential OR author_id=$2 OR $3)
-            ORDER BY id DESC LIMIT 5
-        """, partner["id"], user, role == "admin")
-        info = [partner["name"], f"Статус: {partner['status']}"]
-        info += [f"· {row['body'][:220]}" for row in notes]
-        await message.answer("\n".join(info), reply_markup=keyboard(
-            ("➕ Добавить заметку", f"note:{partner['id']}"),
-            *[(f"{row['day']}: {row['title'][:32]}", f"m:{row['id']}") for row in meetings]))
+        await show_partner_card(message, pool, partner, user, role)
+
+
+@router.callback_query(F.data.regexp(r"^partner_card:[0-9]{1,18}$"))
+async def open_partner_card(query, state: FSMContext, pool):
+    await query.answer()
+    role = await authorized(query, pool)
+    if not role:
+        return
+    partner_id = int(query.data.split(":")[1])
+    partner = await pool.fetchrow("SELECT id,name,stream,status FROM partners WHERE id=$1", partner_id)
+    if not partner:
+        await query.message.answer("Партнёр не найден.", reply_markup=keyboard())
+        return
+    await state.clear()
+    await show_partner_card(query.message, pool, partner, query.from_user.id, role)
+
+
+async def show_partner_card(message, pool, partner, user_id, role):
+    partner_id = partner["id"]
+    access = (partner_id, user_id, role == "admin")
+    meetings = await pool.fetch("""
+        SELECT id,title,day FROM meetings WHERE partner_id=$1 AND deleted_at IS NULL
+          AND (NOT confidential OR author_id=$2 OR $3)
+        ORDER BY day DESC,id DESC LIMIT 8
+    """, *access)
+    step = await pool.fetchrow("""
+        SELECT id,next_step,due_on FROM meetings WHERE partner_id=$1 AND deleted_at IS NULL
+          AND (NOT confidential OR author_id=$2 OR $3) AND NULLIF(btrim(next_step), '') IS NOT NULL
+        ORDER BY due_on NULLS LAST, day DESC, id DESC LIMIT 1
+    """, *access)
+    notes = await pool.fetch("""
+        SELECT body FROM notes WHERE partner_id=$1 AND deleted_at IS NULL
+          AND (NOT confidential OR author_id=$2 OR $3)
+        ORDER BY id DESC LIMIT 5
+    """, *access)
+    last_contact = f"{meetings[0]['day']:%d.%m.%Y}" if meetings else "пока нет встреч"
+    lines = [
+        f"🤝 {partner['name']}",
+        f"Статус: {partner['status']} · {partner['stream']}",
+        f"Последний контакт: {last_contact}",
+    ]
+    choices = []
+    if step:
+        deadline = step["due_on"]
+        due_text = f"до {deadline:%d.%m.%Y}" if deadline else "без срока"
+        if deadline and deadline < today():
+            due_text += " · просрочено"
+        lines.extend(("", f"🎯 Следующий шаг ({due_text})", step["next_step"][:400]))
+        choices.append(("🎯 Встреча с этим шагом", f"pm:{step['id']}:{partner_id}"))
+    else:
+        lines.extend(("", "🎯 Следующий шаг пока не указан."))
+    lines.extend(("", "🗒 Последние заметки"))
+    lines.extend([f"• {row['body'][:200]}" for row in notes] or ["Заметок пока нет."])
+    choices.append(("➕ Добавить заметку", f"note:{partner_id}"))
+    lines.extend(("", "📂 Последние встречи" if meetings else "📂 Встреч пока нет."))
+    choices.extend((f"{row['day']:%d.%m.%Y} · {row['title'][:37]}", f"pm:{row['id']}:{partner_id}")
+                   for row in meetings)
+    choices.append(("← Найти другого партнёра", "partners"))
+    await show_archive_screen(message, "\n".join(lines), keyboard(*choices))
 
 
 @router.callback_query(F.data.regexp(r"^book:[0-9]{1,18}$"))
@@ -641,7 +686,8 @@ async def save_note(message, state: FSMContext, pool):
     await pool.execute("INSERT INTO notes(partner_id,author_id,body) VALUES($1,$2,$3)",
                        data["partner_id"], message.from_user.id, message.text)
     await state.clear()
-    await message.answer("Заметка сохранена.", reply_markup=keyboard())
+    await message.answer("Заметка сохранена.", reply_markup=keyboard(
+        ("← К партнёру", f"partner_card:{data['partner_id']}")))
 
 
 async def choose_date(message, state):
@@ -1059,20 +1105,22 @@ async def show_archive_screen(message, title, markup):
         await message.answer(title, reply_markup=markup)
 
 
-@router.callback_query(F.data.regexp(r"^(m:[0-9]{1,18}|am:[0-9]{1,18}:(all|info|venture|clubs|marketing|team):[0-9]{1,9})$"))
+@router.callback_query(F.data.regexp(r"^(m:[0-9]{1,18}|pm:[0-9]{1,18}:[0-9]{1,18}|am:[0-9]{1,18}:(all|info|venture|clubs|marketing|team):[0-9]{1,9})$"))
 async def open_meeting(query, pool):
     await query.answer()
     role = await authorized(query, pool)
     if not role:
         return
-    _, raw_id, *archive_context = query.data.split(":")
+    source, raw_id, *context = query.data.split(":")
     meeting_id = int(raw_id)
     choices = []
-    if archive_context:
-        selected, page = archive_context
+    if source == "am":
+        selected, page = context
         choices.append(("← К списку встреч", f"archive:{selected}:{page}"))
+    elif source == "pm":
+        choices.append(("← К партнёру", f"partner_card:{context[0]}"))
     row = await pool.fetchrow("""
-        SELECT m.title,m.day,m.author_id,m.stream,m.next_step,m.due_on,m.confidential,
+        SELECT m.title,m.day,m.author_id,m.stream,m.next_step,m.due_on,m.confidential,m.partner_id,
                p.name AS partner_name,a.filename,a.content
         FROM meetings m
         JOIN attachments a ON a.meeting_id=m.id
@@ -1081,6 +1129,8 @@ async def open_meeting(query, pool):
         ORDER BY a.id LIMIT 1
     """, meeting_id, query.from_user.id, role == "admin")
     if row:
+        if row["partner_id"] and source != "pm":
+            choices.append(("🤝 Партнёр", f"partner_card:{row['partner_id']}"))
         if role == "admin" or row["author_id"] == query.from_user.id:
             choices.append(("✏️ Редактировать", f"editm:{meeting_id}"))
             choices.append(("🗑 Удалить встречу", f"delete:{meeting_id}"))
