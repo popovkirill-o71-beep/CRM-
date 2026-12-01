@@ -35,10 +35,68 @@ async def send_due(bot, pool, now):
             await conn.execute("UPDATE meetings SET reminded_at=now() WHERE id=$1", row["id"])
 
 
-async def reminders(bot, pool):
+async def weekly_report(pool, start, end):
+    return format_weekly_report(
+        start,
+        end,
+        await pool.fetch("""
+            SELECT stream,count(*) AS total FROM meetings
+            WHERE day BETWEEN $1 AND $2 AND deleted_at IS NULL
+            GROUP BY stream ORDER BY count(*) DESC,stream
+        """, start, end),
+        await pool.fetchval("""
+            SELECT count(*) FROM meetings
+            WHERE due_on < $1 AND next_step IS NOT NULL AND completed_at IS NULL AND deleted_at IS NULL
+        """, end),
+        await pool.fetchval("""
+            SELECT count(*) FROM partners
+            WHERE (created_at AT TIME ZONE 'Europe/Moscow')::date BETWEEN $1 AND $2
+        """, start, end),
+        await pool.fetch("""
+            SELECT p.name,p.status,max(m.day) AS last_contact FROM partners p
+            JOIN meetings m ON m.partner_id=p.id AND m.deleted_at IS NULL AND m.day <= $1
+            WHERE p.status IN ('Переговоры','Активный партнёр','Пауза')
+            GROUP BY p.id
+            HAVING max(m.day) <= $1::date - CASE p.status
+                WHEN 'Переговоры' THEN 7 WHEN 'Пауза' THEN 90 ELSE 30 END
+            ORDER BY max(m.day),p.id LIMIT 10
+        """, end),
+    )
+
+
+def format_weekly_report(start, end, streams, overdue, new_partners, inactive):
+    count = sum(row["total"] for row in streams)
+    lines = [f"📊 Сводка CRM · {start:%d.%m}–{end:%d.%m.%Y}", "", f"Встреч: {count}"]
+    lines.extend(f"• {row['stream']}: {row['total']}" for row in streams)
+    lines.extend((f"Новых партнёров: {new_partners}", f"Просроченных шагов: {overdue}"))
+    if inactive:
+        lines.extend(("", "Давно не было встреч"))
+        lines.extend(f"• {row['name'][:80]} · {row['status']} · {row['last_contact']:%d.%m.%Y}" for row in inactive)
+    return "\n".join(lines)[:3500]
+
+
+async def send_weekly_report(bot, pool, admin, now):
+    if now.weekday() < 4 or (now.weekday() == 4 and now.hour < 18):
+        return
+    start = now.date() - dt.timedelta(days=now.weekday())
+    friday = start + dt.timedelta(days=4)
+    async with pool.acquire() as conn, conn.transaction():
+        inserted = await conn.fetchval("""
+            INSERT INTO weekly_reports(week_start) VALUES ($1)
+            ON CONFLICT DO NOTHING RETURNING week_start
+        """, start)
+        if inserted:
+            await bot.send_message(admin, await weekly_report(conn, start, friday))
+
+
+async def reminders(bot, pool, admin):
     while True:
         try:
             await send_due(bot, pool, dt.datetime.now(MOSCOW))
         except Exception:
             logging.exception("Ошибка проверки напоминаний")
+        try:
+            await send_weekly_report(bot, pool, admin, dt.datetime.now(MOSCOW))
+        except Exception:
+            logging.exception("Ошибка отправки недельной сводки")
         await asyncio.sleep(60)
