@@ -100,7 +100,10 @@ async def authorized(event, pool):
 
 
 async def home(message):
-    await send_home(message.answer)
+    async def show_home(text, reply_markup):
+        await show_archive_screen(message, text, reply_markup)
+
+    await send_home(show_home)
 
 
 async def send_home(send):
@@ -823,8 +826,7 @@ async def begin_material_upload(query, state: FSMContext, pool):
     text = "Пришли документ как файл до 10 МБ. "
     text += ("Он появится в материалах команды и будет отправляться новым сотрудникам после одобрения."
              if onboarding else "Его смогут скачать все сотрудники с доступом.")
-    await query.message.answer(text,
-                               reply_markup=keyboard(("Отмена", "materials:0")))
+    await show_archive_screen(query.message, text, keyboard(("← К материалам", "materials:0")))
 
 
 @router.message(Materials.upload)
@@ -892,7 +894,7 @@ async def begin(query, state: FSMContext, pool):
     await state.update_data(mode=query.data)
     if query.data == "search":
         await state.set_state(Flow.search)
-        await query.message.answer("Введите слово из темы или конспекта.", reply_markup=keyboard())
+        await show_archive_screen(query.message, "Введите слово из темы или конспекта.", keyboard())
     elif query.data == "team":
         await choose_stream(query.message, state, internal=True)
     else:
@@ -904,8 +906,9 @@ async def begin(query, state: FSMContext, pool):
             GROUP BY p.id ORDER BY max(m.day) DESC LIMIT 5
         """, query.from_user.id)
         choices = [(row["name"], f"p:{row['id']}") for row in recent]
-        await query.message.answer("Введите название партнёра, Telegram или телефон. Можно выбрать из недавних.",
-                                   reply_markup=keyboard(*choices, ("➕ Новый партнёр", "new")))
+        await show_archive_screen(query.message,
+            "Введите название партнёра, Telegram или телефон. Можно выбрать из недавних.",
+            keyboard(*choices, ("➕ Новый партнёр", "new")))
 
 
 @router.message(Flow.partner, F.text)
@@ -938,7 +941,7 @@ async def new_partner(query, state: FSMContext, pool):
         await state.set_state(Flow.new_partner)
         data = await state.get_data()
         back = draft_back(data, "partner") if data.get("mode") == "meeting" else None
-        await query.message.answer("Введите название партнёра.", reply_markup=keyboard(*([back] if back else [])))
+        await show_archive_screen(query.message, "Введите название партнёра.", keyboard(*([back] if back else [])))
 
 
 @router.message(Flow.new_partner, F.text)
@@ -959,8 +962,7 @@ async def choose_stream(message, state, internal=False):
         choices.append(("← К карточке", "draft_back:preview"))
     elif data.get("mode") == "meeting":
         choices.append(("← К выбору партнёра", "draft_back:partner"))
-    await message.answer("Выберите стрим.", reply_markup=keyboard(
-        *choices))
+    await show_archive_screen(message, "Выберите направление.", keyboard(*choices))
 
 
 @router.callback_query(StateFilter(Flow.stream), F.data.regexp(r"^s:[0-4]$"))
@@ -1433,9 +1435,9 @@ async def save_note(message, state: FSMContext, pool):
 async def choose_date(message, state):
     await state.set_state(Flow.date)
     data = await state.get_data()
-    await message.answer("Когда была встреча? Можно ввести дату ДД.ММ.ГГГГ.",
-                         reply_markup=keyboard(("Сегодня", "d:0"), ("Вчера", "d:1"),
-                                               draft_back(data, "stream" if data["mode"] == "team" else "partner")))
+    await show_archive_screen(message, "Когда была встреча? Можно ввести дату ДД.ММ.ГГГГ.",
+        keyboard(("Сегодня", "d:0"), ("Вчера", "d:1"),
+                 draft_back(data, "stream" if data["mode"] == "team" else "partner")))
 
 
 def today():
@@ -1472,8 +1474,8 @@ async def summary_prompt(message, state):
     choices = [draft_back(data, "date")]
     if data.get("filename"):
         choices.insert(0, ("Оставить текущий конспект", "draft_keep_summary"))
-    await message.answer("Отправьте конспект текстом или файлом DOCX, PDF, MD или TXT до 10 МБ.",
-                         reply_markup=keyboard(*choices))
+    await show_archive_screen(message, "Отправьте конспект текстом или файлом DOCX, PDF, MD или TXT до 10 МБ.",
+                              keyboard(*choices))
 
 
 @router.callback_query(StateFilter(Flow.summary), F.data == "draft_keep_summary")
@@ -1508,8 +1510,8 @@ async def summary(message, state: FSMContext, pool):
 async def title_prompt(message, state):
     data = await state.get_data()
     await state.set_state(Flow.title)
-    await message.answer(f"Тема: {data['title']}\nОставьте её или отправьте свою.",
-                         reply_markup=keyboard(("Оставить тему", "keep_title"), draft_back(data, "summary")))
+    await show_archive_screen(message, f"Тема: {data['title']}\nОставьте её или отправьте свою.",
+                              keyboard(("Оставить тему", "keep_title"), draft_back(data, "summary")))
 
 
 @router.callback_query(StateFilter(Flow.title), F.data == "keep_title")
@@ -1529,8 +1531,8 @@ async def new_title(message, state: FSMContext, pool):
 async def ask_next_step(message, state):
     await state.set_state(Flow.next_step)
     data = await state.get_data()
-    await message.answer("Напишите следующий шаг или пропустите.",
-                         reply_markup=keyboard(("Без следующего шага", "skip_step"), draft_back(data, "title")))
+    await show_archive_screen(message, "Напишите следующий шаг или пропустите.",
+                              keyboard(("Без следующего шага", "skip_step"), draft_back(data, "title")))
 
 
 @router.callback_query(StateFilter(Flow.next_step), F.data == "skip_step")
@@ -1558,9 +1560,9 @@ async def next_step(message, state: FSMContext, pool):
 async def due_prompt(message, state):
     await state.set_state(Flow.due)
     data = await state.get_data()
-    await message.answer("Выберите срок или введите дату ДД.ММ.ГГГГ.",
-                         reply_markup=keyboard(("Через 3 дня", "due:3"), ("Через неделю", "due:7"),
-                                               ("Без срока", "due:none"), draft_back(data, "next")))
+    await show_archive_screen(message, "Выберите срок или введите дату ДД.ММ.ГГГГ.",
+        keyboard(("Через 3 дня", "due:3"), ("Через неделю", "due:7"),
+                 ("Без срока", "due:none"), draft_back(data, "next")))
 
 
 @router.callback_query(StateFilter(Flow.due), F.data.in_({"due:3", "due:7", "due:none"}))
@@ -1595,7 +1597,7 @@ async def ask_status(message, state):
         await preview(message, state)
         return
     await state.set_state(Flow.status)
-    await message.answer("Выберите статус партнёра.", reply_markup=keyboard(
+    await show_archive_screen(message, "Выберите статус партнёра.", keyboard(
         *[(name, f"status:{i}") for i, name in enumerate(STATUSES)], ("Без изменений", "status:skip"),
         draft_back(data, "due" if data.get("next_step") else "next")))
 
@@ -1740,7 +1742,7 @@ async def draft_navigation(query, state: FSMContext, pool):
             choices.insert(0, (data["partner_name"], f"p:{data['partner_id']}"))
         if data.get("draft_edit") or action == "draft_edit":
             choices.append(("← К карточке", "draft_back:preview"))
-        await query.message.answer("Введите название или выберите партнёра.", reply_markup=keyboard(*choices))
+        await show_archive_screen(query.message, "Введите название или выберите партнёра.", keyboard(*choices))
         return
     if field == "stream":
         await choose_stream(query.message, state, internal=data["mode"] == "team")
@@ -1829,7 +1831,8 @@ async def search(message, pool):
         ORDER BY day DESC,id DESC LIMIT 15
     """, message.text, message.from_user.id, role == "admin")
     await message.answer("Результаты поиска" if rows else "Совпадений нет.", reply_markup=keyboard(
-        *[(f"{r['day']} · {r['title'][:42]}", f"m:{r['id']}") for r in rows]))
+        *[(f"{r['day']} · {r['title'][:42]}", f"m:{r['id']}") for r in rows],
+        ("← Новый поиск", "search")))
 
 
 ARCHIVE_FILTERS = {
