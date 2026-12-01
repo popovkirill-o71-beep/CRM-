@@ -2,6 +2,7 @@ import asyncio
 import datetime as dt
 import io
 import os
+import re
 from contextlib import suppress
 from functools import partial
 from hashlib import sha256
@@ -61,6 +62,10 @@ class MeetingEdit(StatesGroup):
 
 class Feedback(StatesGroup):
     description = State()
+
+
+class PartnerContact(StatesGroup):
+    value = State()
 
 
 
@@ -735,7 +740,7 @@ async def begin(query, state: FSMContext, pool):
             GROUP BY p.id ORDER BY max(m.day) DESC LIMIT 5
         """, query.from_user.id)
         choices = [(row["name"], f"p:{row['id']}") for row in recent]
-        await query.message.answer("Введите название партнёра или выберите из недавних.",
+        await query.message.answer("Введите название партнёра, Telegram или телефон. Можно выбрать из недавних.",
                                    reply_markup=keyboard(*choices, ("➕ Новый партнёр", "new")))
 
 
@@ -743,18 +748,23 @@ async def begin(query, state: FSMContext, pool):
 async def find_partner(message, state: FSMContext, pool):
     if not await authorized(message, pool):
         return
+    search = message.text.strip().casefold()
+    telegram = normalize_telegram_contact(search)
+    digits = re.sub(r"\D", "", search) if re.fullmatch(r"[+0-9() .-]+", search) else ""
     rows = await pool.fetch("""
         SELECT id,name FROM partners p
         WHERE strpos(name_key,$1)>0 OR EXISTS(
             SELECT 1 FROM partner_aliases a WHERE a.partner_id=p.id AND strpos(a.alias_key,$1)>0
-        ) ORDER BY name LIMIT 12
-    """, message.text.strip().casefold())
+        ) OR telegram_username=$2
+          OR (length($3::text)>=4 AND strpos(phone_number,$3)>0)
+        ORDER BY name LIMIT 12
+    """, search, telegram, digits)
     choices = [(r["name"], f"p:{r['id']}") for r in rows]
     choices.append(("➕ Новый партнёр", "new"))
     if (await state.get_data()).get("draft_edit"):
         choices.append(("← К карточке", "draft_back:preview"))
     await message.answer("Выберите партнёра." if rows else "Совпадений нет. Уточните название или создайте карточку.",
-                         reply_markup=keyboard(*choices))
+                           reply_markup=keyboard(*choices))
 
 
 @router.callback_query(StateFilter(Flow.partner), F.data == "new")
@@ -848,7 +858,9 @@ async def open_partner_card(query, state: FSMContext, pool):
     if not role:
         return
     partner_id = int(query.data.split(":")[1])
-    partner = await pool.fetchrow("SELECT id,name,stream,status FROM partners WHERE id=$1", partner_id)
+    partner = await pool.fetchrow("""
+        SELECT id,name,stream,status,telegram_username,phone_number FROM partners WHERE id=$1
+    """, partner_id)
     if not partner:
         await query.message.answer("Партнёр не найден.", reply_markup=keyboard())
         return
@@ -881,7 +893,15 @@ async def show_partner_card(message, pool, partner, user_id, role):
         f"Статус: {partner['status']} · {partner['stream']}",
         f"Последний контакт: {last_contact}",
     ]
-    choices = []
+    username = partner.get("telegram_username")
+    phone = partner.get("phone_number")
+    if username:
+        lines.append(f"Telegram: @{username}")
+    if phone:
+        lines.append(f"Телефон: {phone}")
+    if not username and not phone:
+        lines.append("Контакты пока не указаны.")
+    choices = [("✏️ Контакты", f"pc:{partner_id}")]
     if step:
         deadline = step["due_on"]
         due_text = f"до {deadline:%d.%m.%Y}" if deadline else "без срока"
@@ -898,7 +918,78 @@ async def show_partner_card(message, pool, partner, user_id, role):
     choices.extend((f"{row['day']:%d.%m.%Y} · {row['title'][:37]}", f"pm:{row['id']}:{partner_id}")
                    for row in meetings)
     choices.append(("← Найти другого партнёра", "partners"))
-    await show_archive_screen(message, "\n".join(lines), keyboard(*choices))
+    markup = keyboard(*choices)
+    if username:
+        markup.inline_keyboard.insert(0, [InlineKeyboardButton(
+            text="✈️ Открыть Telegram", url=f"https://t.me/{username}")])
+    await show_archive_screen(message, "\n".join(lines), markup)
+
+
+def normalize_telegram_contact(value):
+    match = re.fullmatch(r"(?:https://t\.me/|t\.me/|@)?([a-z][a-z0-9_]{3,31})/?", value.lower())
+    return match[1] if match else None
+
+
+def normalize_phone_contact(value):
+    if not re.fullmatch(r"\+[0-9() .-]+", value):
+        return None
+    normalized = "+" + re.sub(r"[^0-9]", "", value)
+    return normalized if re.fullmatch(r"\+[1-9][0-9]{6,14}", normalized) else None
+
+
+@router.callback_query(F.data.regexp(r"^pc:[0-9]{1,18}(:(telegram|phone))?$"))
+async def partner_contacts(query, state: FSMContext, pool):
+    await query.answer()
+    if not await authorized(query, pool):
+        return
+    _, raw_id, *fields = query.data.split(":")
+    partner_id = int(raw_id)
+    partner = await pool.fetchrow("SELECT name,telegram_username,phone_number FROM partners WHERE id=$1", partner_id)
+    if not partner:
+        await query.message.answer("Партнёр не найден.", reply_markup=keyboard())
+        return
+    await state.clear()
+    if not fields:
+        contact = f"@{partner['telegram_username']}" if partner["telegram_username"] else "—"
+        await show_archive_screen(query.message,
+                                  f"Контакты · {partner['name']}\nTelegram: {contact}\nТелефон: {partner['phone_number'] or '—'}",
+                                  keyboard(("✈️ Указать Telegram", f"pc:{partner_id}:telegram"),
+                                           ("☎️ Указать телефон", f"pc:{partner_id}:phone"),
+                                           ("← К партнёру", f"partner_card:{partner_id}")))
+        return
+    field = fields[0]
+    await state.update_data(contact_partner=partner_id, contact_field=field)
+    await state.set_state(PartnerContact.value)
+    prompt = ("Пришлите @имя или ссылку https://t.me/имя." if field == "telegram"
+              else "Пришлите рабочий номер в международном формате, начиная с +.")
+    await show_archive_screen(query.message, prompt + "\nЧтобы удалить значение, отправьте «–».",
+                              keyboard(("← К контактам", f"pc:{partner_id}")))
+
+
+@router.message(PartnerContact.value, F.text)
+async def save_partner_contact(message, state: FSMContext, pool):
+    if not await authorized(message, pool):
+        return
+    data = await state.get_data()
+    partner_id, field = data["contact_partner"], data["contact_field"]
+    value = message.text.strip()
+    clear = value in {"-", "–", "—"}
+    normalize = normalize_telegram_contact if field == "telegram" else normalize_phone_contact
+    normalized = None if clear else normalize(value)
+    if not clear and normalized is None:
+        prompt = "Проверьте @имя или ссылку на профиль t.me." if field == "telegram" else "Введите номер с кодом страны, начиная с +."
+        await message.answer(prompt, reply_markup=keyboard(("← К контактам", f"pc:{partner_id}")))
+        return
+    column = {"telegram": "telegram_username", "phone": "phone_number"}[field]
+    changed = await pool.fetchval(f"""
+        UPDATE partners SET {column}=$2 WHERE id=$1 AND EXISTS (
+            SELECT 1 FROM employees WHERE telegram_id=$3 AND active
+        ) RETURNING id
+    """, partner_id, normalized, message.from_user.id)
+    await state.clear()
+    await message.answer("Контакт сохранён." if changed else "Контакт недоступен.",
+                         reply_markup=keyboard(("← К партнёру", f"partner_card:{partner_id}"),
+                                               ("Контакты", f"pc:{partner_id}")))
 
 
 @router.callback_query(F.data.regexp(r"^book:[0-9]{1,18}$"))
