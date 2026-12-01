@@ -1,5 +1,7 @@
 .env
 .env.*
+reserve-staff.txt
+*.sqlite
 backups/
 legacy/
 **/__pycache__/
