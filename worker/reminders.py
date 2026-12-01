@@ -14,7 +14,7 @@ async def send_due(bot, pool, now):
     meetings = await pool.fetch("""
         SELECT id FROM meetings
         WHERE due_on <= $1 AND reminded_at IS NULL AND deleted_at IS NULL
-          AND next_step IS NOT NULL
+          AND next_step IS NOT NULL AND completed_at IS NULL
         ORDER BY due_on, id
     """, now.date())
     for meeting in meetings:
@@ -22,8 +22,9 @@ async def send_due(bot, pool, now):
             row = await conn.fetchrow("""
                 SELECT m.* FROM meetings m JOIN employees e ON m.author_id=e.telegram_id
                 WHERE m.id=$1 AND e.active AND m.reminded_at IS NULL AND m.deleted_at IS NULL
+                  AND m.completed_at IS NULL AND m.next_step IS NOT NULL AND m.due_on <= $2
                 FOR UPDATE OF m SKIP LOCKED
-            """, meeting["id"])
+            """, meeting["id"], now.date())
             if not row:
                 continue
             try:
