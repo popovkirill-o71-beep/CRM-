@@ -23,6 +23,7 @@ from bot.storage import extract_text, import_legacy, open_database
 from bot.reporting import format_export
 from bot.ai_summary import MAX_INPUT, ai_enabled, summarize
 from bot.helpdesk import BY_ID, MAX_QUESTION, TOPICS, find_topics, qwen_answer
+from bot.meeting_review import review_draft
 from bot.partner_import import apply_import, merge_partners, prepare_import, table_rows
 from worker.reminders import reminders, weekly_report
 
@@ -1830,6 +1831,7 @@ async def preview(message, state):
     ])
     await show_archive_screen(message, text, keyboard(
         ("✅ Сохранить", "save"), ("✏️ Изменить поле", "draft_fields"),
+        ("📝 Проверить конспект", "draft_review"),
         ("👥 Кто был на встрече", "draft_people:0"),
         ("🔒 Конфиденциальность", "private")))
     await state.set_state(Flow.preview)
@@ -1956,6 +1958,36 @@ async def draft_navigation(query, state: FSMContext, pool):
     await prompts[field](query.message, state)
 
 
+async def read_draft(bot, data):
+    if not data.get("file_id"):
+        text = data["summary"]
+        return text, text.encode()
+    file = await bot.get_file(data["file_id"])
+    buffer = await bot.download_file(file.file_path, destination=io.BytesIO())
+    content = buffer.getvalue()
+    text = await asyncio.to_thread(extract_text, data["filename"], content)
+    return text, content
+
+
+@router.callback_query(StateFilter(Flow.preview), F.data == "draft_review")
+async def draft_review(query, state: FSMContext, pool, bot: Bot):
+    await query.answer("Проверяю конспект…")
+    if not await authorized(query, pool):
+        return
+    data = await state.get_data()
+    try:
+        text, _ = await read_draft(bot, data)
+    except (TelegramAPIError, ValueError, OSError, KeyError, BadZipFile, ParseError, PdfReadError):
+        await query.message.answer("Конспект не удалось прочитать. Вернитесь к карточке и проверьте файл.")
+        return
+    if await state.get_state() != Flow.preview.state or await state.get_data() != data:
+        return
+    result = review_draft(text, next_step=data.get("next_step"), due_on=data.get("due_on"),
+                          internal=data.get("mode") == "team")
+    await show_archive_screen(query.message, result, keyboard(
+        ("← К карточке", "draft_back:preview"), ("✏️ Изменить поле", "draft_fields")))
+
+
 @router.callback_query(StateFilter(Flow.preview), F.data == "save")
 async def save(query, state: FSMContext, pool, bot: Bot, admin):
     await query.answer()
@@ -1963,14 +1995,7 @@ async def save(query, state: FSMContext, pool, bot: Bot, admin):
         return
     data = await state.get_data()
     try:
-        if data["file_id"]:
-            file = await bot.get_file(data["file_id"])
-            buffer = await bot.download_file(file.file_path, destination=io.BytesIO())
-            content = buffer.getvalue()
-            text = await asyncio.to_thread(extract_text, data["filename"], content)
-        else:
-            text = data["summary"]
-            content = text.encode()
+        text, content = await read_draft(bot, data)
     except (TelegramAPIError, ValueError, OSError, KeyError, BadZipFile, ParseError, PdfReadError):
         await query.message.answer("Конспект не удалось обработать. Проверьте формат файла или попробуйте ещё раз.")
         return
