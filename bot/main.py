@@ -11,11 +11,11 @@ from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
 
 from aiogram import Bot, Dispatcher, F, Router
-from aiogram.filters import CommandStart, StateFilter
+from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.redis import RedisStorage
-from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import BotCommand, BotCommandScopeAllPrivateChats, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from pypdf.errors import PdfReadError
 
@@ -24,11 +24,14 @@ from bot.reporting import format_export
 from bot.ai_summary import MAX_INPUT, ai_enabled, summarize
 from bot.helpdesk import BY_ID, MAX_QUESTION, TOPICS, find_topics, qwen_answer
 from bot.meeting_review import review_draft
+from bot.meeting_drafts import forget_draft, load_draft, track_meeting_draft
 from bot.partner_import import apply_import, merge_partners, prepare_import, table_rows
 from worker.reminders import reminders, weekly_report
 
 
 router = Router()
+router.message.outer_middleware(track_meeting_draft)
+router.callback_query.outer_middleware(track_meeting_draft)
 STREAMS = ("Инфопартнёры", "Венчурный блок", "Бизнес-клубы", "Маркетинг")
 REGISTRATION_STREAMS = (*STREAMS, "Другое")
 LIMIT = 10 * 1024 * 1024
@@ -102,10 +105,12 @@ HELP_MODEL_SLOT = asyncio.Lock()
 
 ROLE_NAMES = {"admin": "Администратор", "lead": "Тимлид", "member": "Участник"}
 
-def keyboard(*choices):
+def keyboard(*choices, show_home=True):
     buttons = [InlineKeyboardButton(text=label, callback_data=value) for label, value in choices]
     rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
-    return InlineKeyboardMarkup(inline_keyboard=rows + [[InlineKeyboardButton(text="🏠 Меню", callback_data="home")]])
+    if show_home:
+        rows.append([InlineKeyboardButton(text="🏠 Меню", callback_data="home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def authorized(event, pool):
@@ -123,15 +128,9 @@ async def home(message):
 
 async def send_home(send):
     choices = [
-        ("📝 Встреча с партнёром", "meeting"), ("🤝 Партнёры и заметки", "partners"),
-        ("🔎 Найти встречу", "search"),
-        ("💬 Обсуждение команды", "team"),
-        ("📂 Все встречи", "archive:0"),
-        ("📎 Материалы команды", "materials:0"),
-        ("✅ Мои следующие шаги", "my_steps:0"),
-        ("💬 Обратная связь", "feedback"),
-        ("❓ Помощь по боту", "helpdesk"),
-        ("👤 Мой профиль", "profile"),
+        ("📝 Новая встреча", "new_meeting"), ("📂 Архив", "archive:0"),
+        ("🤝 Партнёры", "partners"), ("✅ Мои задачи", "my_steps:0"),
+        ("📎 Материалы", "materials:0"), ("❓ Помощь", "helpdesk"),
     ]
     if RESERVATIONS_ENABLED:
         choices.append(("✋ Хочу написать", "reserve"))
@@ -139,18 +138,13 @@ async def send_home(send):
         choices.append(("📥 Резервные конспекты", "reserve_uploads:0"))
     await send(
         "Привет! Здесь команда хранит конспекты, договорённости и историю работы с партнёрами.\n\n"
-        "📎 Материалы команды — скачай презентацию и памятку о работе с партнёрами. Начни здесь, если ты новичок.\n\n"
-        "📝 Встреча с партнёром — выбери партнёра и дату, прикрепи конспект или вставь текст. "
-        "Укажи следующий шаг и срок, если нужно напоминание.\n\n"
-        "💬 Обсуждение команды — сохрани итоги планёрки или внутреннего созвона.\n\n"
-        "🤝 Партнёры и заметки — посмотри, о чём уже договорились с партнёром, или добавь заметку.\n\n"
-        "📂 Все встречи — открой архив и скачай нужный конспект.\n\n"
-        "🔎 Найти встречу — введи слово из темы или конспекта, если не помнишь дату.\n\n"
-        "✅ Мои следующие шаги — посмотри свои сроки, отметь выполненное или отложи задачу.\n\n"
-        "💬 Обратная связь — сообщи об ошибке или предложи улучшение.\n\n"
-        "❓ Помощь по боту — задай вопрос о работе CRM или открой инструкцию.\n\n"
-        "👤 Мой профиль — проверь свою роль и направление.",
-        reply_markup=keyboard(*choices),
+        "📝 Новая встреча — сохрани конспект встречи с партнёром или обсуждения команды.\n"
+        "📂 Архив — найди встречу или скачай конспект.\n"
+        "🤝 Партнёры — открой карточку и подготовься к разговору.\n"
+        "✅ Мои задачи — проверь следующие шаги и сроки.\n"
+        "📎 Материалы — скачай презентацию и памятку команды.\n"
+        "❓ Помощь — открой справку, профиль или отправь обратную связь.",
+        reply_markup=keyboard(*choices, show_home=False),
     )
 
 
@@ -164,7 +158,8 @@ async def open_helpdesk(query, state: FSMContext, pool):
     await show_archive_screen(query.message,
         "❓ Помощь по боту\nНапиши вопрос о работе CRM. Например: «Как изменить дату встречи?»\n"
         "Для вопроса о кнопках и функциях не нужны сведения о партнёрах или конспекты.",
-        keyboard(("📚 Все темы справки", "help_topics"), ("📝 Чек-лист конспекта", "help_topic:coaching")))
+        keyboard(("📚 Все темы справки", "help_topics"), ("📝 Чек-лист конспекта", "help_topic:coaching"),
+                 ("💬 Обратная связь", "feedback"), ("👤 Мой профиль", "profile")))
 
 
 @router.callback_query(F.data == "help_topics")
@@ -393,9 +388,19 @@ async def send_onboarding(bot, pool, user_id):
 async def profile(query, pool):
     await query.answer()
     role = await authorized(query, pool)
-    if not role:
-        return
-    row = await pool.fetchrow("SELECT display_name,stream,team_role FROM employees WHERE telegram_id=$1", query.from_user.id)
+    if role:
+        await show_profile(query.message, query.from_user, role, pool)
+
+
+@router.message(Command("profile"))
+async def profile_command(message, pool):
+    role = await authorized(message, pool)
+    if role:
+        await show_profile(message, message.from_user, role, pool)
+
+
+async def show_profile(message, user, role, pool):
+    row = await pool.fetchrow("SELECT display_name,stream,team_role FROM employees WHERE telegram_id=$1", user.id)
     choices = (("📋 Заявки на доступ", "access_requests"), ("👥 Сотрудники", "employees:0"),
                ("💬 Очередь обратной связи", "fb_queue:pending:0"),
                ("📊 Сводка за неделю", "weekly_report"), ("📈 Метрики пилота", "pilot_metrics"),
@@ -404,9 +409,9 @@ async def profile(query, pool):
         choices += (("📤 Выгрузить конспекты", "exports"),)
     if role == "admin" and ai_enabled():
         choices += (("✨ ИИ-черновик", "ai_draft"),)
-    name = row["display_name"] or query.from_user.full_name
-    await query.message.answer(f"{name}\nРоль: {row['team_role'] or ROLE_NAMES[role]}\nНаправление: {row['stream'] or '—'}\nСтатус: доступ открыт",
-                               reply_markup=keyboard(*choices))
+    name = row["display_name"] or user.full_name
+    await message.answer(f"{name}\nРоль: {row['team_role'] or ROLE_NAMES[role]}\nНаправление: {row['stream'] or '—'}\nСтатус: доступ открыт",
+                         reply_markup=keyboard(*choices))
 
 
 @router.callback_query(F.data == "ai_draft")
@@ -1086,6 +1091,41 @@ async def back(query, state: FSMContext, pool):
         await home(query.message)
 
 
+@router.callback_query(F.data == "new_meeting")
+async def new_meeting(query, state: FSMContext, pool):
+    await query.answer()
+    if not await authorized(query, pool):
+        return
+    draft = await load_draft(state)
+    choices = [("Встреча с партнёром", "meeting"), ("Обсуждение команды", "team")]
+    if draft:
+        choices.insert(0, ("↩️ Продолжить черновик", "resume_meeting"))
+    await show_archive_screen(query.message, "Какую встречу хотите добавить?", keyboard(*choices))
+
+
+@router.callback_query(F.data == "resume_meeting")
+async def resume_meeting(query, state: FSMContext, pool):
+    await query.answer()
+    if not await authorized(query, pool):
+        return
+    draft = await load_draft(state)
+    if not draft:
+        await show_archive_screen(query.message, "Черновиков пока нет.", keyboard(("Новая встреча", "new_meeting")))
+        return
+    saved = await pool.fetchval(
+        "SELECT id FROM meetings WHERE source_key=$1 AND author_id=$2", draft["source_key"], query.from_user.id)
+    if saved:
+        await state.clear()
+        await forget_draft(state, draft["source_key"])
+        await query.message.answer("Встреча уже сохранена.", reply_markup=keyboard(("Открыть", f"m:{saved}")))
+        return
+    if not draft.get("title"):
+        draft["title"] = f"{draft.get('partner_name') or draft['stream']} — {draft['day']}"
+    draft["draft_edit"] = None
+    await state.set_data(draft)
+    await preview(query.message, state)
+
+
 @router.callback_query(F.data.in_({"meeting", "partners", "reserve", "team", "search"}))
 async def begin(query, state: FSMContext, pool):
     if query.data == "reserve" and not RESERVATIONS_ENABLED:
@@ -1409,7 +1449,7 @@ async def show_partner_card(message, pool, partner, user_id, role):
         lines.append(f"Телефон: {phone}")
     if not username and not phone:
         lines.append("Контакты пока не указаны.")
-    choices = [("✏️ Контакты", f"pc:{partner_id}")]
+    choices = [("📋 Подготовиться к встрече", f"prep:{partner_id}"), ("✏️ Контакты", f"pc:{partner_id}")]
     if role == "admin":
         choices.append(("Объединить с дублем", f"merge_partner:{partner_id}"))
     if await can_manage_aliases(pool, user_id, partner_id):
@@ -1436,6 +1476,53 @@ async def show_partner_card(message, pool, partner, user_id, role):
         markup.inline_keyboard.insert(0, [InlineKeyboardButton(
             text="✈️ Открыть Telegram", url=f"https://t.me/{username}")])
     await show_archive_screen(message, "\n".join(lines), markup)
+
+
+@router.callback_query(F.data.regexp(r"^prep:[0-9]{1,18}$"))
+async def prepare_partner_meeting(query, pool):
+    await query.answer()
+    role = await authorized(query, pool)
+    if not role:
+        return
+    partner_id = int(query.data.split(":")[1])
+    partner = await pool.fetchrow("SELECT name FROM partners WHERE id=$1", partner_id)
+    if not partner:
+        await query.message.answer("Карточка партнёра не найдена.", reply_markup=keyboard(("Партнёры", "partners")))
+        return
+    access = (partner_id, query.from_user.id, role == "admin")
+    last = await pool.fetchrow("""
+        SELECT id,title,day,summary FROM meetings WHERE partner_id=$1 AND deleted_at IS NULL
+          AND (NOT confidential OR author_id=$2 OR $3)
+        ORDER BY day DESC,id DESC LIMIT 1
+    """, *access)
+    steps = await pool.fetch("""
+        SELECT id,next_step,due_on FROM meetings WHERE partner_id=$1 AND deleted_at IS NULL
+          AND (NOT confidential OR author_id=$2 OR $3) AND NULLIF(btrim(next_step), '') IS NOT NULL
+          AND completed_at IS NULL
+        ORDER BY due_on NULLS LAST, day DESC, id DESC LIMIT 3
+    """, *access)
+    lines = [f"📋 Подготовка к встрече с партнёром «{partner['name']}»"]
+    choices = []
+    if last:
+        lines.append(f"Последняя встреча · {last['day']:%d.%m.%Y}\n{last['title']}")
+        summary = last["summary"].strip()
+        if summary:
+            lines.append(summary[:600] + ("…" if len(summary) > 600 else ""))
+        choices.append(("Открыть последнюю встречу", f"pm:{last['id']}:{partner_id}"))
+    else:
+        lines.append("Доступных встреч с партнёром пока нет.")
+    if steps:
+        lines.append("Открытые следующие шаги")
+        for index, step in enumerate(steps, start=1):
+            deadline = step["due_on"]
+            due = f"до {deadline:%d.%m.%Y}" if deadline else "без срока"
+            lines.append(f"{index}. {step['next_step'][:240]} · {due}")
+            if not last or step["id"] != last["id"]:
+                choices.append((f"Встреча по шагу {index}", f"pm:{step['id']}:{partner_id}"))
+    else:
+        lines.append("Открытых следующих шагов пока нет.")
+    choices.append(("← К партнёру", f"partner_card:{partner_id}"))
+    await show_archive_screen(query.message, "\n\n".join(lines), keyboard(*choices))
 
 
 @router.callback_query(F.data.regexp(r"^partner_owner:[0-9]{1,18}:[0-9]{1,6}(:[0-9]{1,18})?$"))
@@ -2078,6 +2165,7 @@ async def save(query, state: FSMContext, pool, bot: Bot, admin):
             FOR UPDATE
         """, data["reserve_upload_id"], query.from_user.id, data["source_key"]):
             await state.clear()
+            await forget_draft(state, data["source_key"])
             await query.message.answer("Этот резервный конспект уже обработан.", reply_markup=keyboard())
             return
         meeting_id = await conn.fetchval("""
@@ -2106,9 +2194,11 @@ async def save(query, state: FSMContext, pool, bot: Bot, admin):
         else:
             meeting_id = await conn.fetchval("SELECT id FROM meetings WHERE source_key=$1", data["source_key"])
             await state.clear()
+            await forget_draft(state, data["source_key"])
             await query.message.answer("Встреча уже сохранена.", reply_markup=keyboard(("Открыть", f"m:{meeting_id}")))
             return
     await state.clear()
+    await forget_draft(state, data["source_key"])
     recipients = {admin}
     if not data.get("confidential") and data["stream"] != "Вся команда":
         leads = await pool.fetch("SELECT telegram_id FROM employees WHERE active AND role='lead' AND stream=$1",
@@ -2175,7 +2265,7 @@ async def archive(query, pool):
         choices.append(("← Предыдущая", f"archive:{selected}:{page - 1}"))
     if len(rows) > page_size:
         choices.append(("Следующая →", f"archive:{selected}:{page + 1}"))
-    choices.append(("🔽 Фильтры", "archive_filters"))
+    choices.extend((("🔎 Найти встречу", "search"), ("🔽 Фильтры", "archive_filters")))
     title = f"📂 {label} · страница {page + 1}"
     if not rows:
         title += "\nНа этой странице встреч нет."
@@ -2461,6 +2551,11 @@ async def main():
             print(f"Перенесено встреч: {await import_legacy(pool, legacy)}", flush=True)
         await seed_onboarding_materials(pool, admin, Path("/legacy/team-materials"))
         async with Bot(os.environ["BOT_TOKEN"]) as bot:
+            with suppress(TelegramAPIError):
+                await bot.set_my_commands([
+                    BotCommand(command="start", description="Главное меню CRM"),
+                    BotCommand(command="profile", description="Мой профиль"),
+                ], scope=BotCommandScopeAllPrivateChats())
             ready.touch()
             task = asyncio.create_task(reminders(bot, pool, admin))
             try:
