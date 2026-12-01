@@ -21,6 +21,7 @@ from pypdf.errors import PdfReadError
 
 from bot.storage import extract_text, import_legacy, open_database
 from bot.reporting import format_export
+from bot.ai_summary import MAX_INPUT, ai_enabled, summarize
 from bot.partner_import import apply_import, merge_partners, prepare_import, table_rows
 from worker.reminders import reminders, weekly_report
 
@@ -81,6 +82,11 @@ class PartnerImport(StatesGroup):
 
 class PartnerMerge(StatesGroup):
     search = State()
+    confirm = State()
+
+
+class AIDraft(StatesGroup):
+    text = State()
     confirm = State()
 
 
@@ -323,9 +329,73 @@ async def profile(query, pool):
                ("📥 Импорт партнёров", "partner_import")) if role == "admin" else ()
     if role in {"admin", "lead"}:
         choices += (("📤 Выгрузить конспекты", "exports"),)
+    if role == "admin" and ai_enabled():
+        choices += (("✨ ИИ-черновик", "ai_draft"),)
     name = row["display_name"] or query.from_user.full_name
     await query.message.answer(f"{name}\nРоль: {row['team_role'] or ROLE_NAMES[role]}\nНаправление: {row['stream'] or '—'}\nСтатус: доступ открыт",
                                reply_markup=keyboard(*choices))
+
+
+@router.callback_query(F.data == "ai_draft")
+async def begin_ai_draft(query, state: FSMContext, pool):
+    await query.answer()
+    if not ai_enabled() or await authorized(query, pool) != "admin":
+        return
+    await state.clear()
+    await state.set_state(AIDraft.text)
+    await show_archive_screen(query.message,
+        "✨ ИИ-черновик конспекта\n"
+        "Пришлите текст без имён, контактов и конфиденциальных сведений, до 4 000 символов. "
+        "Перед отправкой в OpenAI бот покажет текст для подтверждения.",
+        keyboard(("← Отмена", "profile")))
+
+
+@router.message(AIDraft.text, F.text)
+async def preview_ai_input(message, state: FSMContext, pool):
+    if not ai_enabled() or await authorized(message, pool) != "admin":
+        return
+    text = message.text.strip()
+    if not 1 <= len(text) <= MAX_INPUT:
+        await message.answer("Пришлите текст до 4 000 символов.")
+        return
+    await state.update_data(ai_input=text, ai_source_message=message.message_id)
+    await state.set_state(AIDraft.confirm)
+    await message.answer(text)
+    await message.answer(
+        "Отправить показанный текст в OpenAI API для создания черновика?",
+        reply_markup=keyboard(("Подтвердить отправку", f"ai_confirm:{message.message_id}"), ("Отмена", "ai_cancel")))
+
+
+@router.callback_query(StateFilter(AIDraft.text, AIDraft.confirm), F.data == "ai_cancel")
+async def cancel_ai_draft(query, state: FSMContext, pool):
+    await query.answer()
+    if await authorized(query, pool) == "admin":
+        await state.clear()
+        await show_archive_screen(query.message, "Создание черновика отменено.", keyboard(("← Мой профиль", "profile")))
+
+
+@router.callback_query(StateFilter(AIDraft.confirm), F.data.regexp(r"^ai_confirm:[0-9]{1,18}$"))
+async def generate_ai_draft(query, state: FSMContext, pool):
+    await query.answer()
+    if not ai_enabled() or await authorized(query, pool) != "admin":
+        await state.clear()
+        return
+    draft = await state.get_data()
+    if draft.get("ai_source_message") != int(query.data.split(":")[1]):
+        return
+    text = draft["ai_input"]
+    await state.clear()
+    await show_archive_screen(query.message, "Готовлю черновик конспекта…", keyboard())
+    try:
+        result = await asyncio.to_thread(summarize, text)
+    except (OSError, ValueError, KeyError, TypeError):
+        await show_archive_screen(query.message, "ИИ не смог подготовить черновик. Можно попробовать ещё раз.",
+                                  keyboard(("Повторить", "ai_draft")))
+        return
+    await show_archive_screen(query.message,
+        "✨ Черновик конспекта\nПроверьте факты перед сохранением встречи.\n\n" + result[:3500],
+        keyboard(("📝 Встреча с партнёром", "meeting"), ("💬 Обсуждение команды", "team"),
+                 ("Новый черновик", "ai_draft")))
 
 
 @router.callback_query(F.data == "weekly_report")
