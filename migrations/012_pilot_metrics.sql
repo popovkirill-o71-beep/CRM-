@@ -1,0 +1,2 @@
+ALTER TABLE meetings ADD COLUMN created_at TIMESTAMPTZ;
+ALTER TABLE meetings ALTER COLUMN created_at SET DEFAULT now();
