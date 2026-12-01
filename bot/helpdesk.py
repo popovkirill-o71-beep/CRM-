@@ -43,18 +43,25 @@ def find_topics(question):
 def qwen_answer(question, topics):
     if os.getenv("CRM_QWEN_HELP") != "true" or len(topics) < 2:
         return None
-    source = "\n".join(f"{index}. {topic['title']} — {topic['text']}"
+    source = "\n".join(f"{index}. {topic['title']}"
                        for index, topic in enumerate(topics, start=1))
+    indices = list(range(len(topics) + 1))
     payload = {
         "model": "qwen3:0.6b",
         "stream": False,
         "think": False,
+        "format": {
+            "type": "object",
+            "properties": {"article": {"type": "integer", "enum": indices}},
+            "required": ["article"],
+            "additionalProperties": False,
+        },
         "keep_alive": "30s",
-        "options": {"num_ctx": 1024, "num_batch": 64, "num_predict": 8, "num_thread": 1,
+        "options": {"num_ctx": 1024, "num_batch": 64, "num_predict": 24, "num_thread": 1,
                     "temperature": 0.1},
         "messages": [
             {"role": "system", "content": "Выбери одну статью справки, которая отвечает на вопрос. "
-             "Верни только её номер одной цифрой. Если подходящего ответа нет, верни 0.\n\n" + source},
+             "Верни её номер в поле article. Если подходящего ответа нет, верни 0.\n\n" + source},
             {"role": "user", "content": question},
         ],
     }
@@ -63,9 +70,9 @@ def qwen_answer(question, topics):
     try:
         with urlopen(request, timeout=18) as response:
             result = json.load(response)
-        answer = result["message"]["content"].strip()
+        answer = json.loads(result["message"]["content"])["article"]
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
-    if answer not in {str(index) for index in range(1, len(topics) + 1)}:
+    if type(answer) is not int or answer not in indices[1:]:
         return None
-    return topics[int(answer) - 1]
+    return topics[answer - 1]
