@@ -391,10 +391,27 @@ async def confirm_partner_import(query, state: FSMContext, pool):
     if await authorized(query, pool) != "admin":
         return
     rows = (await state.get_data())["partner_import_rows"]
+    await show_archive_screen(query.message, "Сначала сохраняю резервную копию базы. Это может занять около минуты.", keyboard())
+    if not await wait_for_import_backup(pool):
+        await show_archive_screen(query.message, "Не удалось подтвердить резервную копию. Импорт ждёт повторного подтверждения.",
+                                  keyboard(("Повторить импорт", "partner_import_confirm"),
+                                           ("Загрузить другую таблицу", "partner_import")))
+        return
     count = await apply_import(pool, rows)
     await state.clear()
     await show_archive_screen(query.message, f"Импорт завершён. Добавлено карточек: {count}.",
                               keyboard(("🤝 Партнёры и заметки", "partners")))
+
+
+async def wait_for_import_backup(pool, timeout=75):
+    request = await pool.fetchval("INSERT INTO backup_requests DEFAULT VALUES RETURNING id")
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        if await pool.fetchval("SELECT completed_at IS NOT NULL FROM backup_requests WHERE id=$1", request):
+            return True
+        await asyncio.sleep(2)
+    return False
 
 
 EXPORT_STREAMS = ("Все направления", *STREAMS, "Вся команда")
@@ -1014,7 +1031,7 @@ async def open_partner_card(query, state: FSMContext, pool):
         return
     partner_id = int(query.data.split(":")[1])
     partner = await pool.fetchrow("""
-        SELECT id,name,stream,status,telegram_username,phone_number FROM partners
+        SELECT id,name,stream,status,telegram_username,phone_number,owner_id FROM partners
         WHERE id=coalesce((SELECT target_id FROM partner_merges WHERE source_id=$1),$1)
     """, partner_id)
     if not partner:
@@ -1120,6 +1137,13 @@ async def show_partner_card(message, pool, partner, user_id, role):
         f"Статус: {partner['status']} · {partner['stream']}",
         f"Последний контакт: {last_contact}",
     ]
+    if partner.get("owner_id"):
+        owner = await pool.fetchrow("SELECT display_name,role,active FROM employees WHERE telegram_id=$1", partner["owner_id"])
+        if owner:
+            name = owner["display_name"] or ROLE_NAMES[owner["role"]]
+            lines.append(f"Ответственный: {name}" + ("" if owner["active"] else " · доступ отозван"))
+    else:
+        lines.append("Ответственный пока не назначен.")
     username = partner.get("telegram_username")
     phone = partner.get("phone_number")
     if username:
@@ -1133,6 +1157,7 @@ async def show_partner_card(message, pool, partner, user_id, role):
         choices.append(("Объединить с дублем", f"merge_partner:{partner_id}"))
     if await can_manage_aliases(pool, user_id, partner_id):
         choices.append(("🏷 Алиасы", f"aliases:{partner_id}"))
+        choices.append(("👤 Ответственный", f"partner_owner:{partner_id}:0"))
     if step:
         deadline = step["due_on"]
         due_text = f"до {deadline:%d.%m.%Y}" if deadline else "без срока"
@@ -1154,6 +1179,38 @@ async def show_partner_card(message, pool, partner, user_id, role):
         markup.inline_keyboard.insert(0, [InlineKeyboardButton(
             text="✈️ Открыть Telegram", url=f"https://t.me/{username}")])
     await show_archive_screen(message, "\n".join(lines), markup)
+
+
+@router.callback_query(F.data.regexp(r"^partner_owner:[0-9]{1,18}:[0-9]{1,6}(:[0-9]{1,18})?$"))
+async def partner_owner(query, pool):
+    await query.answer()
+    _, raw_partner, raw_page, *choice = query.data.split(":")
+    partner_id, page = int(raw_partner), int(raw_page)
+    if not await authorized(query, pool) or not await can_manage_aliases(pool, query.from_user.id, partner_id):
+        return
+    if choice:
+        owner = int(choice[0]) or None
+        saved = await pool.fetchval("""
+            UPDATE partners SET owner_id=$2 WHERE id=$1
+              AND ($2::bigint IS NULL OR EXISTS (SELECT 1 FROM employees WHERE telegram_id=$2 AND active))
+            RETURNING id
+        """, partner_id, owner)
+        text = "Ответственный обновлён." if saved else "Сотрудник больше недоступен."
+        await show_archive_screen(query.message, text, keyboard(("← К партнёру", f"partner_card:{partner_id}")))
+        return
+    rows = await pool.fetch("""
+        SELECT telegram_id,display_name,role FROM employees WHERE active
+        ORDER BY display_name,telegram_id LIMIT 11 OFFSET $1
+    """, page * 10)
+    buttons = [(row["display_name"][:48] or ROLE_NAMES[row["role"]],
+                f"partner_owner:{partner_id}:{page}:{row['telegram_id']}") for row in rows[:10]]
+    if page:
+        buttons.append(("← Предыдущая", f"partner_owner:{partner_id}:{page - 1}"))
+    if len(rows) > 10:
+        buttons.append(("Следующая →", f"partner_owner:{partner_id}:{page + 1}"))
+    buttons.extend((("Снять назначение", f"partner_owner:{partner_id}:{page}:0"),
+                    ("← К партнёру", f"partner_card:{partner_id}")))
+    await show_archive_screen(query.message, "Кто отвечает за партнёра?", keyboard(*buttons))
 
 
 async def can_manage_aliases(pool, user_id, partner_id):
