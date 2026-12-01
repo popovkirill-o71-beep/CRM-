@@ -68,6 +68,10 @@ class PartnerContact(StatesGroup):
     value = State()
 
 
+class PartnerAliases(StatesGroup):
+    value = State()
+
+
 
 ROLE_NAMES = {"admin": "Администратор", "lead": "Тимлид", "member": "Участник"}
 
@@ -748,7 +752,7 @@ async def begin(query, state: FSMContext, pool):
 async def find_partner(message, state: FSMContext, pool):
     if not await authorized(message, pool):
         return
-    search = message.text.strip().casefold()
+    search = " ".join(message.text.casefold().split())
     telegram = normalize_telegram_contact(search)
     digits = re.sub(r"\D", "", search) if re.fullmatch(r"[+0-9() .-]+", search) else ""
     rows = await pool.fetch("""
@@ -814,10 +818,18 @@ async def select_stream(query, state: FSMContext, pool):
         await after_draft_field(query.message, state, choose_date)
     else:
         name = data.get("new_partner_name") or data["partner_name"]
-        partner = await pool.fetchrow("""
-            INSERT INTO partners(name,name_key,stream) VALUES($1,$2,$3)
-            ON CONFLICT(name_key) DO UPDATE SET name_key=EXCLUDED.name_key RETURNING *
-        """, name, name.casefold(), stream)
+        name_key = " ".join(name.casefold().split())
+        async with pool.acquire() as conn, conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 921))", name_key)
+            partner = await conn.fetchrow("""
+                SELECT p.* FROM partner_aliases a JOIN partners p ON p.id=a.partner_id
+                WHERE a.alias_key=$1 ORDER BY p.id LIMIT 1
+            """, name_key)
+            if partner is None:
+                partner = await conn.fetchrow("""
+                    INSERT INTO partners(name,name_key,stream) VALUES($1,$2,$3)
+                    ON CONFLICT(name_key) DO UPDATE SET name_key=EXCLUDED.name_key RETURNING *
+                """, name, name_key, stream)
         await partner_action(query.message, state, pool, partner)
 
 
@@ -902,6 +914,8 @@ async def show_partner_card(message, pool, partner, user_id, role):
     if not username and not phone:
         lines.append("Контакты пока не указаны.")
     choices = [("✏️ Контакты", f"pc:{partner_id}")]
+    if await can_manage_aliases(pool, user_id, partner_id):
+        choices.append(("🏷 Алиасы", f"aliases:{partner_id}"))
     if step:
         deadline = step["due_on"]
         due_text = f"до {deadline:%d.%m.%Y}" if deadline else "без срока"
@@ -923,6 +937,101 @@ async def show_partner_card(message, pool, partner, user_id, role):
         markup.inline_keyboard.insert(0, [InlineKeyboardButton(
             text="✈️ Открыть Telegram", url=f"https://t.me/{username}")])
     await show_archive_screen(message, "\n".join(lines), markup)
+
+
+async def can_manage_aliases(pool, user_id, partner_id):
+    return await pool.fetchval("""
+        SELECT EXISTS (
+            SELECT 1 FROM employees e CROSS JOIN partners p
+            WHERE e.telegram_id=$1 AND e.active AND p.id=$2
+              AND (e.role='admin' OR (e.role='lead' AND e.stream=p.stream))
+        )
+    """, user_id, partner_id)
+
+
+@router.callback_query(F.data.regexp(r"^aliases:[0-9]{1,18}$"))
+async def partner_aliases(query, state: FSMContext, pool):
+    await query.answer()
+    partner_id = int(query.data.split(":")[1])
+    if not await authorized(query, pool) or not await can_manage_aliases(pool, query.from_user.id, partner_id):
+        return
+    await state.clear()
+    await show_partner_aliases(query.message, pool, partner_id)
+
+
+async def show_partner_aliases(message, pool, partner_id):
+    rows = await pool.fetch("""
+        SELECT alias_key, substr(md5(alias_key), 1, 16) AS button_key
+        FROM partner_aliases WHERE partner_id=$1 ORDER BY alias_key
+    """, partner_id)
+    choices = [("➕ Добавить алиас", f"alias_add:{partner_id}")]
+    choices.extend((f"🗑 {row['alias_key'][:45]}", f"alias_del:{partner_id}:{row['button_key']}") for row in rows)
+    choices.append(("← К партнёру", f"partner_card:{partner_id}"))
+    text = "🏷 Алиасы партнёра\nДобавьте другое написание, сокращение или прежнее название."
+    if not rows:
+        text += "\nАлиасов пока нет."
+    await show_archive_screen(message, text, keyboard(*choices))
+
+
+@router.callback_query(F.data.regexp(r"^alias_add:[0-9]{1,18}$"))
+async def begin_partner_alias(query, state: FSMContext, pool):
+    await query.answer()
+    partner_id = int(query.data.split(":")[1])
+    if not await authorized(query, pool) or not await can_manage_aliases(pool, query.from_user.id, partner_id):
+        return
+    await state.clear()
+    await state.update_data(alias_partner=partner_id)
+    await state.set_state(PartnerAliases.value)
+    await show_archive_screen(query.message, "Напишите алиас одним сообщением, до 100 символов.",
+                              keyboard(("← Отмена", f"aliases:{partner_id}")))
+
+
+async def add_partner_alias(pool, user_id, partner_id, alias):
+    if not await can_manage_aliases(pool, user_id, partner_id):
+        return "denied"
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 921))", alias)
+        if await conn.fetchval("SELECT EXISTS (SELECT 1 FROM partners WHERE name_key=$1)", alias):
+            return "name"
+        if await conn.fetchval("SELECT EXISTS (SELECT 1 FROM partner_aliases WHERE alias_key=$1)", alias):
+            return "alias"
+        await conn.fetchval("SELECT id FROM partners WHERE id=$1 FOR NO KEY UPDATE", partner_id)
+        if await conn.fetchval("SELECT count(*) FROM partner_aliases WHERE partner_id=$1", partner_id) >= 20:
+            return "limit"
+        await conn.execute("INSERT INTO partner_aliases(partner_id,alias_key) VALUES ($1,$2)", partner_id, alias)
+    return "added"
+
+
+@router.message(PartnerAliases.value, F.text)
+async def save_partner_alias(message, state: FSMContext, pool):
+    if not await authorized(message, pool):
+        return
+    partner_id = (await state.get_data())["alias_partner"]
+    alias = " ".join(message.text.casefold().split())
+    if not 2 <= len(alias) <= 100:
+        await message.answer("Алиас должен содержать от 2 до 100 символов.")
+        return
+    result = await add_partner_alias(pool, message.from_user.id, partner_id, alias)
+    texts = {"added": "Алиас добавлен. Теперь по нему можно найти партнёра.",
+             "name": "Такое название уже есть в справочнике.",
+             "alias": "Этот алиас уже используется.",
+             "limit": "Достигнут лимит в 20 алиасов для партнёра.",
+             "denied": "Для этого партнёра изменение алиасов недоступно."}
+    if result in {"added", "denied", "limit"}:
+        await state.clear()
+    await message.answer(texts[result], reply_markup=keyboard(("← К алиасам", f"aliases:{partner_id}")))
+
+
+@router.callback_query(F.data.regexp(r"^alias_del:[0-9]{1,18}:[0-9a-f]{16}$"))
+async def delete_partner_alias(query, pool):
+    await query.answer()
+    _, raw_id, key = query.data.split(":")
+    partner_id = int(raw_id)
+    if not await authorized(query, pool) or not await can_manage_aliases(pool, query.from_user.id, partner_id):
+        return
+    await pool.execute("DELETE FROM partner_aliases WHERE partner_id=$1 AND substr(md5(alias_key),1,16)=$2",
+                       partner_id, key)
+    await show_partner_aliases(query.message, pool, partner_id)
 
 
 def normalize_telegram_contact(value):
