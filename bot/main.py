@@ -30,6 +30,7 @@ from bot.helpdesk import BY_ID, MAX_QUESTION, TOPICS, find_topics, qwen_answer
 from bot.meeting_review import review_draft
 from bot.meeting_drafts import forget_draft, load_draft, track_meeting_draft
 from bot.partner_import import apply_import, merge_partners, prepare_import, table_rows
+from bot.partner_message_ai import TOPIC_MARKER, configuration as partner_ai_configuration, rewrite_partner_message
 from worker.reminders import reminders, weekly_report
 
 
@@ -105,6 +106,7 @@ class HelpDesk(StatesGroup):
 
 
 HELP_MODEL_SLOT = asyncio.Lock()
+PARTNER_AI_SLOT = asyncio.Lock()
 
 
 ROLE_NAMES = {"admin": "Администратор", "lead": "Тимлид", "member": "Участник"}
@@ -1527,14 +1529,19 @@ async def prepare_partner_meeting(query, pool):
     await show_archive_screen(query.message, "\n\n".join(lines), keyboard(*choices))
 
 
+def partner_message_topic(partner_name, meeting):
+    topic = " ".join(meeting["title"].split()).strip(" «»")
+    if topic.casefold() == f"{partner_name} — {meeting['day'].isoformat()}".casefold():
+        return ""
+    if len(topic) > 90:
+        topic = topic[:90].rsplit(" ", 1)[0] + "…"
+    return topic
+
+
 def partner_message_text(partner_name, meeting):
     if not meeting:
         return "Здравствуйте! Хотелось бы обсудить возможное сотрудничество. Удобно созвониться на этой неделе?"
-    topic = " ".join(meeting["title"].split()).strip(" «»")
-    if topic.casefold() == f"{partner_name} — {meeting['day'].isoformat()}".casefold():
-        topic = ""
-    if len(topic) > 90:
-        topic = topic[:90].rsplit(" ", 1)[0] + "…"
+    topic = partner_message_topic(partner_name, meeting)
     first_line = "Спасибо за встречу."
     if topic:
         first_line += f" Хотелось бы вернуться к теме «{topic}»."
@@ -1543,12 +1550,15 @@ def partner_message_text(partner_name, meeting):
     return f"Здравствуйте! {first_line} {question}"
 
 
-@router.callback_query(F.data.regexp(r"^partner_message:[0-9]{1,18}$"))
+@router.callback_query(F.data.regexp(r"^partner_message:[0-9]{1,18}(:ai)?$"))
 async def draft_partner_message(query, pool):
-    await query.answer()
-    if not await authorized(query, pool):
+    _, raw_id, *action = query.data.split(":")
+    role = await authorized(query, pool)
+    ai_available = role == "admin" and partner_ai_configuration() is not None
+    await query.answer("Улучшаю черновик…" if action and ai_available else None)
+    if not role:
         return
-    partner_id = int(query.data.split(":")[1])
+    partner_id = int(raw_id)
     partner = await pool.fetchrow("SELECT name,telegram_username,phone_number FROM partners WHERE id=$1", partner_id)
     if not partner:
         await query.message.answer("Карточка партнёра не найдена.", reply_markup=keyboard(("Партнёры", "partners")))
@@ -1559,7 +1569,20 @@ async def draft_partner_message(query, pool):
         ORDER BY day DESC,id DESC LIMIT 1
     """, partner_id)
     draft = partner_message_text(partner["name"], meeting)
-    markup = keyboard(("← К партнёру", f"partner_card:{partner_id}"))
+    improved = None
+    if action and ai_available and not PARTNER_AI_SLOT.locked():
+        kind = "intro" if not meeting else "next_step" if meeting["has_open_step"] else "followup"
+        topic = partner_message_topic(partner["name"], meeting) if meeting else ""
+        async with PARTNER_AI_SLOT:
+            improved = await asyncio.to_thread(rewrite_partner_message, kind, bool(topic))
+        if improved:
+            draft = improved.replace(TOPIC_MARKER, topic)
+    choices = [("← К партнёру", f"partner_card:{partner_id}")]
+    if ai_available and not improved:
+        choices.insert(0, ("✨ Улучшить черновик", f"partner_message:{partner_id}:ai"))
+    if improved:
+        choices.insert(0, ("Обычный шаблон", f"partner_message:{partner_id}"))
+    markup = keyboard(*choices)
     buttons = [InlineKeyboardButton(text="Копировать", copy_text=CopyTextButton(text=draft))]
     contact = (normalize_telegram_contact(partner["telegram_username"] or "") or
                normalize_phone_contact(partner["phone_number"] or ""))
@@ -1567,9 +1590,9 @@ async def draft_partner_message(query, pool):
         url = f"https://t.me/{contact}?{urlencode({'text': draft}, quote_via=quote)}"
         buttons.insert(0, InlineKeyboardButton(text="Открыть чат с черновиком", url=url))
     markup.inline_keyboard.insert(0, buttons)
-    await show_archive_screen(
-        query.message, f"✉️ Черновик для «{partner['name']}»\n\n{draft}\n\n"
-        "Проверьте текст перед отправкой.", markup)
+    footer = "ИИ сейчас недоступен. Показан обычный шаблон.\n" if action and ai_available and not improved else ""
+    await show_archive_screen(query.message,
+        f"✉️ Черновик для «{partner['name']}»\n\n{draft}\n\n{footer}Проверьте текст перед отправкой.", markup)
 
 
 @router.callback_query(F.data.regexp(r"^partner_owner:[0-9]{1,18}:[0-9]{1,6}(:[0-9]{1,18})?$"))
