@@ -7,6 +7,7 @@ from contextlib import suppress
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
+from urllib.parse import quote, urlencode
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
 
@@ -15,7 +16,10 @@ from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.redis import RedisStorage
-from aiogram.types import BotCommand, BotCommandScopeAllPrivateChats, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import (
+    BotCommand, BotCommandScopeAllPrivateChats, BufferedInputFile, CopyTextButton,
+    InlineKeyboardButton, InlineKeyboardMarkup,
+)
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from pypdf.errors import PdfReadError
 
@@ -1471,11 +1475,8 @@ async def show_partner_card(message, pool, partner, user_id, role):
     choices.extend((f"{row['day']:%d.%m.%Y} · {row['title'][:37]}", f"pm:{row['id']}:{partner_id}")
                    for row in meetings)
     choices.append(("← Найти другого партнёра", "partners"))
-    markup = keyboard(*choices)
-    if username:
-        markup.inline_keyboard.insert(0, [InlineKeyboardButton(
-            text="✈️ Открыть Telegram", url=f"https://t.me/{username}")])
-    await show_archive_screen(message, "\n".join(lines), markup)
+    choices.insert(0, ("✉️ Написать партнёру", f"partner_message:{partner_id}"))
+    await show_archive_screen(message, "\n".join(lines), keyboard(*choices))
 
 
 @router.callback_query(F.data.regexp(r"^prep:[0-9]{1,18}$"))
@@ -1522,7 +1523,53 @@ async def prepare_partner_meeting(query, pool):
     else:
         lines.append("Открытых следующих шагов пока нет.")
     choices.append(("← К партнёру", f"partner_card:{partner_id}"))
+    choices.insert(0, ("✉️ Написать партнёру", f"partner_message:{partner_id}"))
     await show_archive_screen(query.message, "\n\n".join(lines), keyboard(*choices))
+
+
+def partner_message_text(partner_name, meeting):
+    if not meeting:
+        return "Здравствуйте! Хотелось бы обсудить возможное сотрудничество. Удобно созвониться на этой неделе?"
+    topic = " ".join(meeting["title"].split()).strip(" «»")
+    if topic.casefold() == f"{partner_name} — {meeting['day'].isoformat()}".casefold():
+        topic = ""
+    if len(topic) > 90:
+        topic = topic[:90].rsplit(" ", 1)[0] + "…"
+    first_line = "Спасибо за встречу."
+    if topic:
+        first_line += f" Хотелось бы вернуться к теме «{topic}»."
+    question = ("Удобно уточнить следующий шаг и сроки?" if meeting["has_open_step"]
+                else "Удобно продолжить обсуждение на этой неделе?")
+    return f"Здравствуйте! {first_line} {question}"
+
+
+@router.callback_query(F.data.regexp(r"^partner_message:[0-9]{1,18}$"))
+async def draft_partner_message(query, pool):
+    await query.answer()
+    if not await authorized(query, pool):
+        return
+    partner_id = int(query.data.split(":")[1])
+    partner = await pool.fetchrow("SELECT name,telegram_username,phone_number FROM partners WHERE id=$1", partner_id)
+    if not partner:
+        await query.message.answer("Карточка партнёра не найдена.", reply_markup=keyboard(("Партнёры", "partners")))
+        return
+    meeting = await pool.fetchrow("""
+        SELECT title,day,completed_at IS NULL AND NULLIF(btrim(next_step), '') IS NOT NULL AS has_open_step
+        FROM meetings WHERE partner_id=$1 AND deleted_at IS NULL AND NOT confidential
+        ORDER BY day DESC,id DESC LIMIT 1
+    """, partner_id)
+    draft = partner_message_text(partner["name"], meeting)
+    markup = keyboard(("← К партнёру", f"partner_card:{partner_id}"))
+    buttons = [InlineKeyboardButton(text="Копировать", copy_text=CopyTextButton(text=draft))]
+    contact = (normalize_telegram_contact(partner["telegram_username"] or "") or
+               normalize_phone_contact(partner["phone_number"] or ""))
+    if contact:
+        url = f"https://t.me/{contact}?{urlencode({'text': draft}, quote_via=quote)}"
+        buttons.insert(0, InlineKeyboardButton(text="Открыть чат с черновиком", url=url))
+    markup.inline_keyboard.insert(0, buttons)
+    await show_archive_screen(
+        query.message, f"✉️ Черновик для «{partner['name']}»\n\n{draft}\n\n"
+        "Проверьте текст перед отправкой.", markup)
 
 
 @router.callback_query(F.data.regexp(r"^partner_owner:[0-9]{1,18}:[0-9]{1,6}(:[0-9]{1,18})?$"))
