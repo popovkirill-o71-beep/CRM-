@@ -476,7 +476,7 @@ async def begin(query, state: FSMContext, pool):
 
 
 @router.message(Flow.partner, F.text)
-async def find_partner(message, pool):
+async def find_partner(message, state: FSMContext, pool):
     if not await authorized(message, pool):
         return
     rows = await pool.fetch("""
@@ -485,9 +485,12 @@ async def find_partner(message, pool):
             SELECT 1 FROM partner_aliases a WHERE a.partner_id=p.id AND strpos(a.alias_key,$1)>0
         ) ORDER BY name LIMIT 12
     """, message.text.strip().casefold())
+    choices = [(r["name"], f"p:{r['id']}") for r in rows]
+    choices.append(("➕ Новый партнёр", "new"))
+    if (await state.get_data()).get("draft_edit"):
+        choices.append(("← К карточке", "draft_back:preview"))
     await message.answer("Выберите партнёра." if rows else "Совпадений нет. Уточните название или создайте карточку.",
-                         reply_markup=keyboard(*[(r["name"], f"p:{r['id']}") for r in rows],
-                                               ("➕ Новый партнёр", "new")))
+                         reply_markup=keyboard(*choices))
 
 
 @router.callback_query(StateFilter(Flow.partner), F.data == "new")
@@ -495,7 +498,9 @@ async def new_partner(query, state: FSMContext, pool):
     await query.answer()
     if await authorized(query, pool):
         await state.set_state(Flow.new_partner)
-        await query.message.answer("Введите название партнёра.", reply_markup=keyboard())
+        data = await state.get_data()
+        back = draft_back(data, "partner") if data.get("mode") == "meeting" else None
+        await query.message.answer("Введите название партнёра.", reply_markup=keyboard(*([back] if back else [])))
 
 
 @router.message(Flow.new_partner, F.text)
@@ -503,15 +508,21 @@ async def enter_partner(message, state: FSMContext, pool):
     name = message.text.strip()
     if not await authorized(message, pool) or not 0 < len(name) <= 120:
         return
-    await state.update_data(partner_name=name)
+    await state.update_data(new_partner_name=name)
     await choose_stream(message, state)
 
 
 async def choose_stream(message, state, internal=False):
     await state.set_state(Flow.stream)
+    data = await state.get_data()
     streams = (*STREAMS, "Вся команда") if internal else STREAMS
+    choices = [(name, f"s:{i}") for i, name in enumerate(streams)]
+    if data.get("draft_edit"):
+        choices.append(("← К карточке", "draft_back:preview"))
+    elif data.get("mode") == "meeting":
+        choices.append(("← К выбору партнёра", "draft_back:partner"))
     await message.answer("Выберите стрим.", reply_markup=keyboard(
-        *[(name, f"s:{i}") for i, name in enumerate(streams)]))
+        *choices))
 
 
 @router.callback_query(StateFilter(Flow.stream), F.data.regexp(r"^s:[0-4]$"))
@@ -526,12 +537,13 @@ async def select_stream(query, state: FSMContext, pool):
     stream = (*STREAMS, "Вся команда")[index]
     if data["mode"] == "team":
         await state.update_data(stream=stream)
-        await choose_date(query.message, state)
+        await after_draft_field(query.message, state, choose_date)
     else:
+        name = data.get("new_partner_name") or data["partner_name"]
         partner = await pool.fetchrow("""
             INSERT INTO partners(name,name_key,stream) VALUES($1,$2,$3)
             ON CONFLICT(name_key) DO UPDATE SET name_key=EXCLUDED.name_key RETURNING *
-        """, data["partner_name"], data["partner_name"].casefold(), stream)
+        """, name, name.casefold(), stream)
         await partner_action(query.message, state, pool, partner)
 
 
@@ -549,7 +561,9 @@ async def partner_action(message, state, pool, partner):
     data = await state.get_data()
     await state.update_data(partner_id=partner["id"], partner_name=partner["name"], stream=partner["stream"])
     if data["mode"] == "meeting":
-        await choose_date(message, state)
+        if data.get("partner_id") != partner["id"]:
+            await state.update_data(status=None)
+        await after_draft_field(message, state, choose_date)
     elif data["mode"] == "reserve":
         if not RESERVATIONS_ENABLED:
             await state.clear()
@@ -632,8 +646,10 @@ async def save_note(message, state: FSMContext, pool):
 
 async def choose_date(message, state):
     await state.set_state(Flow.date)
+    data = await state.get_data()
     await message.answer("Когда была встреча? Можно ввести дату ДД.ММ.ГГГГ.",
-                         reply_markup=keyboard(("Сегодня", "d:0"), ("Вчера", "d:1")))
+                         reply_markup=keyboard(("Сегодня", "d:0"), ("Вчера", "d:1"),
+                                               draft_back(data, "stream" if data["mode"] == "team" else "partner")))
 
 
 def today():
@@ -661,9 +677,24 @@ async def date_text(message, state: FSMContext, pool):
 
 async def ask_summary(message, state, day):
     await state.update_data(day=day.isoformat())
+    await after_draft_field(message, state, summary_prompt)
+
+
+async def summary_prompt(message, state):
+    data = await state.get_data()
     await state.set_state(Flow.summary)
+    choices = [draft_back(data, "date")]
+    if data.get("filename"):
+        choices.insert(0, ("Оставить текущий конспект", "draft_keep_summary"))
     await message.answer("Отправьте конспект текстом или файлом DOCX, PDF, MD или TXT до 10 МБ.",
-                         reply_markup=keyboard())
+                         reply_markup=keyboard(*choices))
+
+
+@router.callback_query(StateFilter(Flow.summary), F.data == "draft_keep_summary")
+async def keep_summary(query, state: FSMContext, pool):
+    await query.answer()
+    if await authorized(query, pool) and (await state.get_data()).get("filename"):
+        await after_draft_field(query.message, state, title_prompt)
 
 
 @router.message(Flow.summary, F.text | F.document)
@@ -683,47 +714,67 @@ async def summary(message, state: FSMContext, pool):
     else:
         await state.update_data(filename="summary.md", file_id=None, summary=message.text)
     data = await state.get_data()
-    title = f"{data.get('partner_name') or data['stream']} — {data['day']}"
+    title = data.get("title") or f"{data.get('partner_name') or data['stream']} — {data['day']}"
     await state.update_data(title=title, source_key=f"telegram:{message.chat.id}:{message.message_id}")
+    await after_draft_field(message, state, title_prompt)
+
+
+async def title_prompt(message, state):
+    data = await state.get_data()
     await state.set_state(Flow.title)
-    await message.answer(f"Тема: {title}\nОставьте её или отправьте свою.",
-                         reply_markup=keyboard(("Оставить тему", "keep_title")))
+    await message.answer(f"Тема: {data['title']}\nОставьте её или отправьте свою.",
+                         reply_markup=keyboard(("Оставить тему", "keep_title"), draft_back(data, "summary")))
 
 
 @router.callback_query(StateFilter(Flow.title), F.data == "keep_title")
 async def keep_title(query, state: FSMContext, pool):
     await query.answer()
     if await authorized(query, pool):
-        await ask_next_step(query.message, state)
+        await after_draft_field(query.message, state, ask_next_step)
 
 
 @router.message(Flow.title, F.text)
 async def new_title(message, state: FSMContext, pool):
     if await authorized(message, pool) and 0 < len(message.text.strip()) <= 200:
         await state.update_data(title=message.text.strip())
-        await ask_next_step(message, state)
+        await after_draft_field(message, state, ask_next_step)
 
 
 async def ask_next_step(message, state):
     await state.set_state(Flow.next_step)
-    await message.answer("Напишите следующий шаг или пропустите.", reply_markup=keyboard(("Пропустить", "skip_step")))
+    data = await state.get_data()
+    await message.answer("Напишите следующий шаг или пропустите.",
+                         reply_markup=keyboard(("Без следующего шага", "skip_step"), draft_back(data, "title")))
 
 
 @router.callback_query(StateFilter(Flow.next_step), F.data == "skip_step")
 async def skip_step(query, state: FSMContext, pool):
     await query.answer()
     if await authorized(query, pool):
-        await ask_status(query.message, state)
+        await state.update_data(next_step=None, due_on=None)
+        await after_draft_field(query.message, state, ask_status)
 
 
 @router.message(Flow.next_step, F.text)
 async def next_step(message, state: FSMContext, pool):
     if await authorized(message, pool):
-        await state.update_data(next_step=message.text.strip()[:400])
-        await state.set_state(Flow.due)
-        await message.answer("Выберите срок или введите дату ДД.ММ.ГГГГ.",
-                             reply_markup=keyboard(("Через 3 дня", "due:3"), ("Через неделю", "due:7"),
-                                                   ("Без срока", "due:none")))
+        value = message.text.strip()
+        if not 0 < len(value) <= 400:
+            await message.answer("Введите следующий шаг длиной до 400 символов.")
+            return
+        await state.update_data(next_step=value)
+        if (await state.get_data()).get("draft_edit") == "next":
+            await after_draft_field(message, state, ask_status)
+        else:
+            await due_prompt(message, state)
+
+
+async def due_prompt(message, state):
+    await state.set_state(Flow.due)
+    data = await state.get_data()
+    await message.answer("Выберите срок или введите дату ДД.ММ.ГГГГ.",
+                         reply_markup=keyboard(("Через 3 дня", "due:3"), ("Через неделю", "due:7"),
+                                               ("Без срока", "due:none"), draft_back(data, "next")))
 
 
 @router.callback_query(StateFilter(Flow.due), F.data.in_({"due:3", "due:7", "due:none"}))
@@ -731,9 +782,9 @@ async def due_button(query, state: FSMContext, pool):
     await query.answer()
     if await authorized(query, pool):
         value = query.data[4:]
-        if value != "none":
-            await state.update_data(due_on=(today() + dt.timedelta(days=int(value))).isoformat())
-        await ask_status(query.message, state)
+        due = None if value == "none" else (today() + dt.timedelta(days=int(value))).isoformat()
+        await state.update_data(due_on=due)
+        await after_draft_field(query.message, state, ask_status)
 
 
 @router.message(Flow.due, F.text)
@@ -746,19 +797,21 @@ async def due_text(message, state: FSMContext, pool):
         await message.answer("Введите дату в формате ДД.ММ.ГГГГ.")
         return
     await state.update_data(due_on=day.isoformat())
-    await ask_status(message, state)
+    await after_draft_field(message, state, ask_status)
 
 
 STATUSES = ("Лид", "Первый контакт", "Переговоры", "Договорились", "Активный партнёр", "Пауза", "Отказ")
 
 
 async def ask_status(message, state):
-    if not (await state.get_data()).get("partner_id"):
+    data = await state.get_data()
+    if not data.get("partner_id"):
         await preview(message, state)
         return
     await state.set_state(Flow.status)
     await message.answer("Выберите статус партнёра.", reply_markup=keyboard(
-        *[(name, f"status:{i}") for i, name in enumerate(STATUSES)], ("Без изменений", "status:skip")))
+        *[(name, f"status:{i}") for i, name in enumerate(STATUSES)], ("Без изменений", "status:skip"),
+        draft_back(data, "due" if data.get("next_step") else "next")))
 
 
 @router.callback_query(StateFilter(Flow.status, Flow.preview), F.data.regexp(r"^status:([0-6]|skip)$"))
@@ -770,6 +823,7 @@ async def status(query, state: FSMContext, pool):
             await state.update_data(status=STATUSES[int(index)])
         else:
             await state.update_data(status=None)
+        await state.update_data(draft_edit=None)
         await preview(query.message, state)
 
 
@@ -777,15 +831,17 @@ async def preview(message, state):
     data = await state.get_data()
     confidentiality = "Да" if data.get("confidential") else "Нет"
     text = "\n".join([
-        data["title"], data["day"], data["stream"],
+        "Проверьте карточку встречи", data["title"], data["day"], data["stream"],
+        f"Партнёр: {data.get('partner_name') or '—'}",
         f"Конспект: {data['filename']}",
         f"Следующий шаг: {data.get('next_step') or '—'}",
         f"Срок: {data.get('due_on') or '—'}",
         f"Статус: {data.get('status') or 'без изменений'}",
         f"Конфиденциально: {confidentiality}",
     ])
-    await message.answer(text, reply_markup=keyboard(
-        ("✅ Сохранить", "save"), ("🔒 Конфиденциальность", "private"), ("✏️ Изменить тему", "retitle")))
+    await show_archive_screen(message, text, keyboard(
+        ("✅ Сохранить", "save"), ("✏️ Изменить поле", "draft_fields"),
+        ("🔒 Конфиденциальность", "private")))
     await state.set_state(Flow.preview)
 
 
@@ -799,8 +855,77 @@ async def edit_preview(query, state: FSMContext, pool):
         await state.update_data(confidential=not data.get("confidential", False))
         await preview(query.message, state)
     else:
-        await state.set_state(Flow.title)
-        await query.message.answer("Отправьте исправленную тему.", reply_markup=keyboard(("Оставить тему", "keep_title")))
+        await state.update_data(draft_edit="title")
+        await title_prompt(query.message, state)
+
+
+def draft_back(data, step):
+    return ("← К карточке", "draft_back:preview") if data.get("draft_edit") else ("← Назад", f"draft_back:{step}")
+
+
+async def after_draft_field(message, state, default_prompt):
+    if (await state.get_data()).get("draft_edit"):
+        await state.update_data(draft_edit=None)
+        await preview(message, state)
+    else:
+        await default_prompt(message, state)
+
+
+@router.callback_query(StateFilter(Flow.preview), F.data == "draft_fields")
+async def draft_fields(query, state: FSMContext, pool):
+    await query.answer()
+    if not await authorized(query, pool):
+        return
+    data = await state.get_data()
+    fields = [("Дата", "date"), ("Тема", "title"), ("Конспект", "summary"), ("Следующий шаг", "next")]
+    fields.insert(0, ("Партнёр", "partner") if data["mode"] == "meeting" else ("Направление", "stream"))
+    if data.get("next_step"):
+        fields.append(("Срок", "due"))
+    if data.get("partner_id"):
+        fields.append(("Статус партнёра", "status"))
+    await show_archive_screen(query.message, "Что исправить перед сохранением?", keyboard(
+        *[(label, f"draft_edit:{field}") for label, field in fields], ("← К карточке", "draft_back:preview")))
+
+
+@router.callback_query(F.data.regexp(r"^draft_(edit|back):(partner|stream|date|summary|title|next|due|status|preview)$"))
+async def draft_navigation(query, state: FSMContext, pool):
+    await query.answer()
+    if not await authorized(query, pool):
+        return
+    data = await state.get_data()
+    if data.get("mode") not in {"meeting", "team"}:
+        return
+    action, field = query.data.split(":")
+    if action == "draft_edit":
+        if await state.get_state() != Flow.preview.state:
+            return
+        if field == "due" and not data.get("next_step"):
+            return
+        await state.update_data(draft_edit=field)
+    if field == "preview":
+        if data.get("filename"):
+            await state.update_data(draft_edit=None)
+            await preview(query.message, state)
+        return
+    if field == "partner":
+        await state.set_state(Flow.partner)
+        choices = [("➕ Новый партнёр", "new")]
+        if data.get("partner_id"):
+            choices.insert(0, (data["partner_name"], f"p:{data['partner_id']}"))
+        if data.get("draft_edit") or action == "draft_edit":
+            choices.append(("← К карточке", "draft_back:preview"))
+        await query.message.answer("Введите название или выберите партнёра.", reply_markup=keyboard(*choices))
+        return
+    if field == "stream":
+        await choose_stream(query.message, state, internal=data["mode"] == "team")
+        return
+    if field in {"summary", "title", "next", "due", "status"} and not data.get("filename") and field != "summary":
+        return
+    if field == "summary" and not data.get("day"):
+        return
+    prompts = {"date": choose_date, "summary": summary_prompt, "title": title_prompt,
+               "next": ask_next_step, "due": due_prompt, "status": ask_status}
+    await prompts[field](query.message, state)
 
 
 @router.callback_query(StateFilter(Flow.preview), F.data == "save")
@@ -921,7 +1046,7 @@ async def archive_filters(query, pool):
 
 
 async def show_archive_screen(message, title, markup):
-    if message.text is None:
+    if message.text is None or not message.from_user or not message.from_user.is_bot:
         await message.answer(title, reply_markup=markup)
         return
     try:
