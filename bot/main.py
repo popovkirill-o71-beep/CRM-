@@ -55,6 +55,11 @@ class Materials(StatesGroup):
     upload = State()
 
 
+class MeetingEdit(StatesGroup):
+    value = State()
+
+
+
 ROLE_NAMES = {"admin": "Администратор", "lead": "Тимлид", "member": "Участник"}
 
 def keyboard(*choices):
@@ -902,11 +907,143 @@ async def open_meeting(query, pool):
         meeting_id = int(query.data[2:])
         choices = []
         if role == "admin" or row["author_id"] == query.from_user.id:
+            choices.append(("✏️ Редактировать", f"editm:{meeting_id}"))
             choices.append(("🗑 Удалить встречу", f"delete:{meeting_id}"))
         await query.message.answer_document(BufferedInputFile(row["content"], filename=row["filename"]),
                                             caption=f"{row['title']} · {row['day']}", reply_markup=keyboard(*choices))
     else:
         await query.message.answer("Встреча недоступна.", reply_markup=keyboard())
+
+
+EDIT_FIELDS = {
+    "title": ("Тема", "Введите новую тему встречи, до 200 символов."),
+    "day": ("Дата", "Введите дату встречи в формате ДД.ММ.ГГГГ."),
+    "partner": ("Партнёр", "Введите часть названия партнёра или его алиас. Чтобы убрать привязку, отправьте «–»."),
+    "next_step": ("Следующий шаг", "Введите следующий шаг, до 400 символов. Чтобы очистить шаг и срок, отправьте «–»."),
+    "due_on": ("Срок", "Введите срок в формате ДД.ММ.ГГГГ. Чтобы убрать срок, отправьте «–»."),
+}
+
+
+@router.callback_query(F.data.regexp(r"^editm:[0-9]{1,18}(:(title|day|partner|next_step|due_on))?$"))
+async def edit_meeting(query, state: FSMContext, pool):
+    role = await authorized(query, pool)
+    if not role:
+        await query.answer()
+        return
+    _, raw_id, *fields = query.data.split(":")
+    meeting_id = int(raw_id)
+    title = await pool.fetchval("""
+        SELECT title FROM meetings WHERE id=$1 AND deleted_at IS NULL
+          AND (author_id=$2 OR $3)
+    """, meeting_id, query.from_user.id, role == "admin")
+    if title is None:
+        await query.answer("Встреча недоступна для редактирования.", show_alert=True)
+        return
+    await query.answer()
+    await state.clear()
+    if not fields:
+        await query.message.answer(f"Что изменить во встрече «{title}»?", reply_markup=keyboard(
+            *[(label, f"editm:{meeting_id}:{key}") for key, (label, _) in EDIT_FIELDS.items()],
+            ("К карточке", f"m:{meeting_id}"),
+        ))
+        return
+    field = fields[0]
+    await state.set_state(MeetingEdit.value)
+    await state.update_data(meeting_id=meeting_id, field=field)
+    await query.message.answer(EDIT_FIELDS[field][1], reply_markup=keyboard(
+        ("← К полям встречи", f"editm:{meeting_id}")))
+
+
+@router.message(MeetingEdit.value, F.text)
+async def change_meeting_value(message, state: FSMContext, pool):
+    role = await authorized(message, pool)
+    if not role:
+        return
+    data = await state.get_data()
+    field = data["field"]
+    meeting_id = data["meeting_id"]
+    value = message.text.strip()
+    clear = value in {"-", "–", "—"}
+    if field in {"day", "due_on"} and not (field == "due_on" and clear):
+        try:
+            value = dt.datetime.strptime(value, "%d.%m.%Y").date()
+        except ValueError:
+            await message.answer(EDIT_FIELDS[field][1])
+            return
+    if field in {"title", "next_step"} and not 0 < len(value) <= (200 if field == "title" else 400):
+        await message.answer(EDIT_FIELDS[field][1])
+        return
+    if field == "partner" and not clear:
+        rows = await pool.fetch("""
+            SELECT id,name FROM partners p
+            WHERE strpos(name_key,$1)>0 OR EXISTS(
+                SELECT 1 FROM partner_aliases a WHERE a.partner_id=p.id AND strpos(a.alias_key,$1)>0
+            ) ORDER BY name LIMIT 10
+        """, value.casefold())
+        await message.answer("Выберите партнёра." if rows else "Партнёр не найден. Уточните название.", reply_markup=keyboard(
+            *[(row["name"], f"emp:{meeting_id}:{row['id']}") for row in rows],
+            ("← К полям встречи", f"editm:{meeting_id}"),
+        ))
+        return
+    new_value = None if clear and field in {"partner", "next_step", "due_on"} else value
+    await store_meeting_edit(message, state, pool, message.from_user.id, role, meeting_id, field, new_value)
+
+
+@router.callback_query(StateFilter(MeetingEdit.value), F.data.regexp(r"^emp:[0-9]{1,18}:[0-9]{1,18}$"))
+async def change_meeting_partner(query, state: FSMContext, pool):
+    await query.answer()
+    role = await authorized(query, pool)
+    if not role:
+        return
+    _, meeting_id, partner_id = query.data.split(":")
+    data = await state.get_data()
+    if data.get("field") != "partner" or data.get("meeting_id") != int(meeting_id):
+        return
+    await store_meeting_edit(query.message, state, pool, query.from_user.id, role,
+                             int(meeting_id), "partner", int(partner_id))
+
+
+async def store_meeting_edit(message, state, pool, user_id, role, meeting_id, field, value):
+    updates = {
+        "title": "title=$4",
+        "day": "day=$4",
+        "partner": "partner_id=$4, stream=COALESCE((SELECT stream FROM partners WHERE id=$4), stream)",
+        "next_step": "next_step=$4, due_on=CASE WHEN $4 IS NULL THEN NULL ELSE due_on END, "
+                     "reminded_at=CASE WHEN next_step IS DISTINCT FROM $4 THEN NULL ELSE reminded_at END",
+        "due_on": "due_on=$4, reminded_at=CASE WHEN due_on IS DISTINCT FROM $4 THEN NULL ELSE reminded_at END",
+    }
+    async with pool.acquire() as conn, conn.transaction():
+        old = await conn.fetchrow("""
+            SELECT partner_id, next_step FROM meetings
+            WHERE id=$1 AND deleted_at IS NULL AND (author_id=$2 OR $3) FOR UPDATE
+        """, meeting_id, user_id, role == "admin")
+        if old is None:
+            await state.clear()
+            await message.answer("Встреча недоступна для редактирования.", reply_markup=keyboard())
+            return
+        if field == "due_on" and value is not None and not old["next_step"]:
+            await message.answer("Сначала укажите следующий шаг.", reply_markup=keyboard(
+                ("Указать следующий шаг", f"editm:{meeting_id}:next_step"),
+                ("← К полям встречи", f"editm:{meeting_id}")))
+            return
+        ids = []
+        if field in {"day", "partner"}:
+            ids = sorted({item for item in (old["partner_id"], value if field == "partner" else None) if item is not None})
+            if ids:
+                await conn.fetch("SELECT id FROM partners WHERE id=ANY($1::bigint[]) ORDER BY id FOR NO KEY UPDATE", ids)
+        await conn.execute(f"""
+            UPDATE meetings SET {updates[field]}
+            WHERE id=$1 AND deleted_at IS NULL AND (author_id=$2 OR $3)
+        """, meeting_id, user_id, role == "admin", value)
+        if ids:
+            await conn.execute("""
+                UPDATE partners p SET last_contact_at=(
+                    SELECT max(day) FROM meetings WHERE partner_id=p.id AND deleted_at IS NULL
+                ) WHERE p.id=ANY($1::bigint[])
+            """, ids)
+    await state.clear()
+    await message.answer("Изменение сохранено.", reply_markup=keyboard(
+        ("Открыть встречу", f"m:{meeting_id}"), ("✏️ Изменить ещё", f"editm:{meeting_id}")))
 
 
 @router.callback_query(F.data.regexp(r"^delete:[0-9]{1,18}$"))
