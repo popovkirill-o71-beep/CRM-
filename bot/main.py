@@ -319,7 +319,7 @@ async def profile(query, pool):
     row = await pool.fetchrow("SELECT display_name,stream,team_role FROM employees WHERE telegram_id=$1", query.from_user.id)
     choices = (("📋 Заявки на доступ", "access_requests"), ("👥 Сотрудники", "employees:0"),
                ("💬 Очередь обратной связи", "fb_queue:pending:0"),
-               ("📊 Сводка за неделю", "weekly_report"),
+               ("📊 Сводка за неделю", "weekly_report"), ("📈 Метрики пилота", "pilot_metrics"),
                ("📥 Импорт партнёров", "partner_import")) if role == "admin" else ()
     if role in {"admin", "lead"}:
         choices += (("📤 Выгрузить конспекты", "exports"),)
@@ -336,6 +336,67 @@ async def show_weekly_report(query, pool):
     day = today()
     report = await weekly_report(pool, day - dt.timedelta(days=day.weekday()), day)
     await show_archive_screen(query.message, report, keyboard(("← Мой профиль", "profile")))
+
+
+@router.callback_query(F.data.regexp(r"^pilot_metrics(?::(7|30|90))?$"))
+async def show_pilot_metrics(query, pool):
+    await query.answer()
+    if await authorized(query, pool) != "admin":
+        return
+    _, *period = query.data.split(":")
+    days = int(period[0]) if period else 30
+    end = today()
+    start = end - dt.timedelta(days=days - 1)
+    report = await pilot_metrics(pool, start, end)
+    await show_archive_screen(query.message, report, keyboard(
+        *[(f"{span} дн.", f"pilot_metrics:{span}") for span in (7, 30, 90) if span != days],
+        ("← Мой профиль", "profile")))
+
+
+async def pilot_metrics(pool, start, end):
+    totals = await pool.fetchrow("""
+        WITH period AS (
+            SELECT author_id,day,(created_at AT TIME ZONE 'Europe/Moscow')::date AS saved_day
+            FROM meetings WHERE deleted_at IS NULL AND day BETWEEN $1 AND $2
+        )
+        SELECT count(*) AS meetings,count(DISTINCT author_id) AS authors,
+            count(*) FILTER(WHERE saved_day >= day) AS measured,
+            count(*) FILTER(WHERE saved_day = day) AS same_day,
+            count(*) FILTER(WHERE saved_day = day + 1) AS next_day
+        FROM period
+    """, start, end)
+    streams = await pool.fetch("""
+        SELECT stream,count(*) AS meetings,count(DISTINCT author_id) AS authors
+        FROM meetings WHERE deleted_at IS NULL AND day BETWEEN $1 AND $2
+        GROUP BY stream ORDER BY count(*) DESC,stream
+    """, start, end)
+    merged = await pool.fetchval("""
+        SELECT count(*) FROM partner_merges
+        WHERE (merged_at AT TIME ZONE 'Europe/Moscow')::date BETWEEN $1 AND $2
+    """, start, end)
+    lines = [
+        f"📈 Метрики пилота · {start:%d.%m}–{end:%d.%m.%Y}", "",
+        f"Встреч в CRM: {totals['meetings']}",
+        f"Сотрудников сохранили встречи: {totals['authors']}",
+        f"Объединено карточек-дублей: {merged}", "",
+    ]
+    measured = totals["measured"]
+    if measured:
+        same, following = totals["same_day"], totals["next_day"]
+        lines.extend([
+            f"Скорость записи · {measured} встреч с известным временем сохранения",
+            f"• В день встречи: {same} из {measured} ({same / measured:.0%})",
+            f"• На следующий день: {following}",
+            f"• Позже: {measured - same - following}",
+        ])
+    else:
+        lines.append("Скорость записи появится после сохранения новых встреч.")
+    if totals["meetings"] > measured:
+        lines.append(f"Вне расчёта скорости: {totals['meetings'] - measured}.")
+    if streams:
+        lines.extend(("", "Активность по направлениям"))
+        lines.extend(f"• {row['stream']}: {row['meetings']} встреч · авторов: {row['authors']}" for row in streams)
+    return "\n".join(lines)
 
 
 @router.callback_query(F.data == "partner_import")
