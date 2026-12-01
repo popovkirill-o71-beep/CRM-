@@ -15,7 +15,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.redis import RedisStorage
 from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from pypdf.errors import PdfReadError
 
 from bot.storage import extract_text, import_legacy, open_database
@@ -869,50 +869,109 @@ async def search(message, pool):
         *[(f"{r['day']} · {r['title'][:42]}", f"m:{r['id']}") for r in rows]))
 
 
-@router.callback_query(F.data.regexp(r"^archive:[0-9]{1,9}$"))
+ARCHIVE_FILTERS = {
+    "all": ("Все встречи", None),
+    "info": ("Инфопартнёры", ["Инфопартнёры"]),
+    "venture": ("Венчурный блок", ["Венчурный блок", "Венчурные партнёры"]),
+    "clubs": ("Бизнес-клубы", ["Бизнес-клубы"]),
+    "marketing": ("Маркетинг", ["Маркетинг"]),
+    "team": ("Без партнёра", None),
+}
+
+
+@router.callback_query(F.data.regexp(r"^archive:(?:(all|info|venture|clubs|marketing|team):)?[0-9]{1,9}$"))
 async def archive(query, pool):
     await query.answer()
     role = await authorized(query, pool)
     if not role:
         return
-    page = int(query.data.split(":")[1])
+    _, *parts, page_text = query.data.split(":")
+    selected = parts[0] if parts else "all"
+    page = int(page_text)
+    label, streams = ARCHIVE_FILTERS[selected]
     page_size = 10
     rows = await pool.fetch("""
         SELECT id, title, day FROM meetings
         WHERE deleted_at IS NULL AND (NOT confidential OR author_id=$1 OR $2)
-        ORDER BY day DESC, id DESC LIMIT $3 OFFSET $4
-    """, query.from_user.id, role == "admin", page_size + 1, page * page_size)
-    choices = [(f"{row['day']} · {row['title'][:42]}", f"m:{row['id']}") for row in rows[:page_size]]
+          AND ($3::text[] IS NULL OR stream=ANY($3))
+          AND (NOT $4 OR partner_id IS NULL)
+        ORDER BY day DESC, id DESC LIMIT $5 OFFSET $6
+    """, query.from_user.id, role == "admin", streams, selected == "team", page_size + 1, page * page_size)
+    choices = [(f"{row['day']:%d.%m.%Y} · {row['title'][:42]}", f"am:{row['id']}:{selected}:{page}")
+               for row in rows[:page_size]]
     if page:
-        choices.append(("← Предыдущая", f"archive:{page - 1}"))
+        choices.append(("← Предыдущая", f"archive:{selected}:{page - 1}"))
     if len(rows) > page_size:
-        choices.append(("Следующая →", f"archive:{page + 1}"))
-    title = f"Все встречи · страница {page + 1}" if rows else "На этой странице встреч нет."
-    await query.message.answer(title, reply_markup=keyboard(*choices))
+        choices.append(("Следующая →", f"archive:{selected}:{page + 1}"))
+    choices.append(("🔽 Фильтры", "archive_filters"))
+    title = f"📂 {label} · страница {page + 1}"
+    if not rows:
+        title += "\nНа этой странице встреч нет."
+    await show_archive_screen(query.message, title, keyboard(*choices))
 
 
-@router.callback_query(F.data.regexp(r"^m:[0-9]{1,18}$"))
+@router.callback_query(F.data == "archive_filters")
+async def archive_filters(query, pool):
+    await query.answer()
+    if not await authorized(query, pool):
+        return
+    await show_archive_screen(query.message, "🔽 Какие встречи показать?", keyboard(
+        *[(label, f"archive:{key}:0") for key, (label, _) in ARCHIVE_FILTERS.items()]
+    ))
+
+
+async def show_archive_screen(message, title, markup):
+    if message.text is None:
+        await message.answer(title, reply_markup=markup)
+        return
+    try:
+        await message.edit_text(title, reply_markup=markup)
+    except TelegramBadRequest as error:
+        if "message is not modified" in str(error).lower():
+            return
+        if "message can't be edited" not in str(error).lower():
+            raise
+        await message.answer(title, reply_markup=markup)
+
+
+@router.callback_query(F.data.regexp(r"^(m:[0-9]{1,18}|am:[0-9]{1,18}:(all|info|venture|clubs|marketing|team):[0-9]{1,9})$"))
 async def open_meeting(query, pool):
     await query.answer()
     role = await authorized(query, pool)
     if not role:
         return
+    _, raw_id, *archive_context = query.data.split(":")
+    meeting_id = int(raw_id)
+    choices = []
+    if archive_context:
+        selected, page = archive_context
+        choices.append(("← К списку встреч", f"archive:{selected}:{page}"))
     row = await pool.fetchrow("""
-        SELECT m.title,m.day,m.author_id,a.filename,a.content FROM meetings m
+        SELECT m.title,m.day,m.author_id,m.stream,m.next_step,m.due_on,m.confidential,
+               p.name AS partner_name,a.filename,a.content
+        FROM meetings m
         JOIN attachments a ON a.meeting_id=m.id
+        LEFT JOIN partners p ON p.id=m.partner_id
         WHERE m.id=$1 AND m.deleted_at IS NULL AND (NOT m.confidential OR m.author_id=$2 OR $3)
         ORDER BY a.id LIMIT 1
-    """, int(query.data[2:]), query.from_user.id, role == "admin")
+    """, meeting_id, query.from_user.id, role == "admin")
     if row:
-        meeting_id = int(query.data[2:])
-        choices = []
         if role == "admin" or row["author_id"] == query.from_user.id:
             choices.append(("✏️ Редактировать", f"editm:{meeting_id}"))
             choices.append(("🗑 Удалить встречу", f"delete:{meeting_id}"))
+        details = [row["title"], f"{row['day']:%d.%m.%Y} · {row['stream']}"]
+        if row["partner_name"]:
+            details.append(f"Партнёр: {row['partner_name']}")
+        if row["next_step"]:
+            details.append(f"Следующий шаг: {row['next_step']}")
+        if row["due_on"]:
+            details.append(f"Срок: {row['due_on']:%d.%m.%Y}")
+        if row["confidential"]:
+            details.append("🔒 Конфиденциально")
         await query.message.answer_document(BufferedInputFile(row["content"], filename=row["filename"]),
-                                            caption=f"{row['title']} · {row['day']}", reply_markup=keyboard(*choices))
+                                            caption="\n".join(details)[:900], reply_markup=keyboard(*choices))
     else:
-        await query.message.answer("Встреча недоступна.", reply_markup=keyboard())
+        await query.message.answer("Встреча недоступна.", reply_markup=keyboard(*choices))
 
 
 EDIT_FIELDS = {
