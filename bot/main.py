@@ -28,6 +28,7 @@ from bot.reporting import format_export
 from bot.weekly_tasks import router as weekly_tasks_router
 from bot.daily_joke import router as daily_joke_router
 from bot.team_social import router as team_social_router
+from bot.community import router as community_router, show_community
 from bot.team_meetings import notification_worker, router as team_meetings_router
 from bot.study_export import export_enabled, export_study_row
 from bot.ai_summary import MAX_INPUT, ai_enabled, summarize
@@ -143,6 +144,7 @@ async def send_home(send):
         ("🤝 Партнёры", "partners"), ("✅ Мои задачи", "my_steps:0"),
         ("📅 Общие встречи", "tm:home"), ("😄 Шутка дня", "joke:open"),
         ("☕ Кофе недели", "coffee:open"), ("📸 Фото дня", "photo:home"),
+        ("О команде и канале", "community:home"),
         ("📎 Материалы", "materials:0"), ("❓ Помощь", "helpdesk"),
     ]
     if RESERVATIONS_ENABLED:
@@ -227,14 +229,17 @@ async def start(message, state: FSMContext, pool):
     if message.chat.type != "private":
         return
     await state.clear()
+    if (message.text or "").split(maxsplit=1)[1:] == ["community"]:
+        await show_community(message, pool, message.from_user.id)
+        return
     if await authorized(message, pool):
         await home(message)
         return
     status = await pool.fetchval("SELECT status FROM access_requests WHERE telegram_id=$1", message.from_user.id)
     if status == "pending":
-        await message.answer("Твоя заявка ожидает решения администратора.")
+        await message.answer("Твоя заявка ожидает решения администратора.", reply_markup=keyboard(("О команде", "community:home"), show_home=False))
     elif status == "approved":
-        await message.answer("Доступ отключён. Обратись к администратору.")
+        await message.answer("Доступ отключён. Обратись к администратору.", reply_markup=keyboard(("О команде", "community:home"), show_home=False))
     else:
         hints = {
             "rejected": "Предыдущая заявка отклонена. Можно подать новую.",
@@ -242,7 +247,8 @@ async def start(message, state: FSMContext, pool):
         }
         hint = hints.get(status, "Для доступа к CRM подай заявку.")
         await message.answer(hint, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="📝 Подать заявку", callback_data="apply")
+            InlineKeyboardButton(text="📝 Подать заявку", callback_data="apply"),
+            InlineKeyboardButton(text="О команде и подписке", callback_data="community:home")
         ]]))
 
 
@@ -2657,6 +2663,7 @@ async def main():
     pool = await open_database(admin)
     storage = RedisStorage.from_url(os.environ["REDIS_URL"])
     dispatcher = Dispatcher(storage=storage, events_isolation=storage.create_isolation())
+    dispatcher.include_router(community_router)
     dispatcher.include_router(team_social_router)
     dispatcher.include_router(daily_joke_router)
     dispatcher.include_router(team_meetings_router)

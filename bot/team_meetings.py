@@ -13,6 +13,7 @@ from aiogram.fsm.state import State, StatesGroup
 from bot.weekly_tasks import menu
 from bot.daily_joke import enqueue_jokes, jokes_menu
 from bot.team_social import coffee_menu, enqueue_social
+from bot.community import draw_community_coffee
 
 router = Router(name="team_meetings")
 MOSCOW = ZoneInfo("Europe/Moscow")
@@ -287,4 +288,8 @@ async def notification_worker(bot, pool):
                                    row["event_key"], row["recipient"])
         except Exception:
             log.exception("Team notification worker failed")
+        try:
+            await draw_community_coffee(bot, pool)
+        except Exception:
+            log.exception("Community coffee worker failed")
         await asyncio.sleep(30)
