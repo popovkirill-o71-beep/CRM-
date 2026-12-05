@@ -1,4 +1,5 @@
 import datetime as dt
+import os
 from random import SystemRandom
 
 from aiogram import F, Router
@@ -10,9 +11,14 @@ from bot.weekly_tasks import menu
 
 router = Router(name="team_social")
 randomizer = SystemRandom()
-ANNOUNCEMENT = ("☕ Кофе недели в Вышке! Каждую неделю среди записавшихся участников команды "
-                "случайно выбирается один победитель. Кирилл угощает его кофе. Участие бесплатное и добровольное. "
-                "Итог — в понедельник в 09:00 МСК. Можно выйти до конца недели.")
+ANNOUNCEMENT = ("☕ Кофе недели в Вышке! Чтобы участвовать, поделитесь самым интересным за неделю. "
+                "Это может быть результат, наблюдение или забавный случай. Историю с вашим именем увидят "
+                "все активные участники команды в боте. В понедельник в 09:00 МСК бот случайно выбирает "
+                "одного победителя. Кирилл угощает его кофе и сам не участвует в выборе победителя.")
+
+
+class CoffeeInput(StatesGroup):
+    story = State()
 
 
 class PhotoInput(StatesGroup):
@@ -20,7 +26,9 @@ class PhotoInput(StatesGroup):
 
 
 def coffee_menu():
-    return menu(("Участвовать", "coffee:join"), ("Выйти из розыгрыша", "coffee:leave"),
+    return menu(("Поделиться историей", "coffee:join"),
+                ("Истории команды", "coffee:stories:0:0"),
+                ("Удалить мою историю", "coffee:leave"),
                 ("Кофе недели", "coffee:open"))
 
 
@@ -28,29 +36,105 @@ def week_of(day):
     return day - dt.timedelta(days=day.weekday())
 
 
+def excluded_from_draw():
+    primary = os.environ["ADMIN_TELEGRAM_ID"]
+    extra = os.getenv("CRM_COFFEE_EXCLUDED_IDS", "")
+    return [int(value.strip()) for value in (primary + "," + extra).split(",") if value.strip()]
+
+
 async def active(pool, user):
     return bool(await pool.fetchval("SELECT active FROM employees WHERE telegram_id=$1", user))
 
 
-@router.callback_query(F.message.chat.type == ChatType.PRIVATE, F.data.in_({"coffee:open","coffee:join","coffee:leave"}))
-async def coffee_action(query, pool):
+@router.callback_query(F.message.chat.type == ChatType.PRIVATE,
+                       F.data.in_({"coffee:open","coffee:join","coffee:leave","coffee:cancel"}))
+async def coffee_action(query, state, pool):
     await query.answer()
     user = query.from_user.id
     if not await active(pool, user):
         return
     week = week_of(dt.datetime.now(MOSCOW).date())
+    if query.data == "coffee:cancel":
+        if await state.get_state() == CoffeeInput.story.state:
+            await state.clear()
+    elif query.data == "coffee:join":
+        await state.clear()
+        await state.set_state(CoffeeInput.story)
+        await query.message.answer(
+            "Напишите до 600 символов. После отправки историю и ваше имя увидит команда. "
+            "Можно прислать новую версию или удалить историю до конца недели. "
+            "Партнёрские данные и личные сведения других людей оставьте за рамками истории.",
+            reply_markup=menu(("Отмена","coffee:cancel")))
+        return
+    elif query.data == "coffee:leave":
+        await pool.execute("DELETE FROM coffee_entries WHERE week_start=$1 AND employee_id=$2", week,user)
+    published = await pool.fetchval("""
+        SELECT EXISTS(SELECT 1 FROM coffee_entries
+                      WHERE week_start=$1 AND employee_id=$2 AND story IS NOT NULL)
+    """, week,user)
+    count = await pool.fetchval("""
+        SELECT count(*) FROM coffee_entries c JOIN employees e ON e.telegram_id=c.employee_id
+        WHERE c.week_start=$1 AND e.active AND c.story IS NOT NULL AND NOT c.employee_id=ANY($2::bigint[])
+    """, week,excluded_from_draw())
+    status = "У вас пока нет истории за эту неделю."
+    if published:
+        status = ("История опубликована. Ваш аккаунт не участвует в розыгрыше."
+                  if user in excluded_from_draw() else "История опубликована. Вы участвуете.")
+    await query.message.answer(f"{ANNOUNCEMENT}\n\nУчастников розыгрыша: {count}. {status}",
+                               reply_markup=coffee_menu())
+
+
+@router.message(CoffeeInput.story, F.chat.type == ChatType.PRIVATE, F.text)
+async def coffee_story(message, state, pool):
+    who = message.from_user.id
+    text = message.text.strip()
+    if not await active(pool, who):
+        await state.clear()
+        return
+    if not 5 <= len(text) <= 600 or text.startswith("/"):
+        await message.answer("Отправьте историю длиной от 5 до 600 символов.",
+                             reply_markup=menu(("Отмена","coffee:cancel")))
+        return
+    week = week_of(dt.datetime.now(MOSCOW).date())
     async with pool.acquire() as conn, conn.transaction():
-        if query.data == "coffee:join":
-            await conn.execute("INSERT INTO coffee_rounds(week_start) VALUES($1) ON CONFLICT DO NOTHING", week)
-            await conn.execute("INSERT INTO coffee_entries VALUES($1,$2) ON CONFLICT DO NOTHING", week,user)
-        elif query.data == "coffee:leave":
-            await conn.execute("DELETE FROM coffee_entries WHERE week_start=$1 AND employee_id=$2", week,user)
-        joined = await conn.fetchval("SELECT EXISTS(SELECT 1 FROM coffee_entries WHERE week_start=$1 AND employee_id=$2)",
-                                     week,user)
-        count = await conn.fetchval("""SELECT count(*) FROM coffee_entries c JOIN employees e ON e.telegram_id=c.employee_id
-                                       WHERE c.week_start=$1 AND e.active""", week)
-    text = f"{ANNOUNCEMENT}\n\nУчастников: {count}. " + ("Вы участвуете." if joined else "Вы пока не участвуете.")
-    await query.message.answer(text, reply_markup=coffee_menu())
+        await conn.execute("INSERT INTO coffee_rounds(week_start) VALUES($1) ON CONFLICT DO NOTHING", week)
+        await conn.execute("""
+            INSERT INTO coffee_entries(week_start,employee_id,story) VALUES($1,$2,$3)
+            ON CONFLICT(week_start,employee_id) DO UPDATE SET story=EXCLUDED.story
+        """, week, who, text)
+    await state.clear()
+    result = ("История опубликована для команды. Ваш аккаунт не участвует в розыгрыше."
+              if who in excluded_from_draw() else "История опубликована для команды. Вы участвуете в розыгрыше.")
+    await message.answer(result, reply_markup=coffee_menu())
+
+
+@router.callback_query(F.message.chat.type == ChatType.PRIVATE,
+                       F.data.regexp(r"^coffee:stories:[01]:\d{1,6}$"))
+async def coffee_stories(query, pool):
+    await query.answer()
+    if not await active(pool, query.from_user.id):
+        return
+    _, _, offset, raw_page = query.data.split(":")
+    page = int(raw_page)
+    week = week_of(dt.datetime.now(MOSCOW).date()) - dt.timedelta(weeks=int(offset))
+    rows = await pool.fetch("""
+        SELECT e.display_name,c.story FROM coffee_entries c JOIN employees e ON e.telegram_id=c.employee_id
+        WHERE c.week_start=$1 AND c.story IS NOT NULL AND e.active
+        ORDER BY c.employee_id LIMIT 5 OFFSET $2
+    """, week, page*4)
+    text = f"Истории команды • неделя с {week:%d.%m.%Y}"
+    if rows:
+        text += "\n\n" + "\n\n".join(f"{row['display_name']}: {row['story']}" for row in rows[:4])
+    else:
+        text += "\n\nИсторий на этой странице пока нет."
+    buttons = []
+    if page:
+        buttons.append(("← Назад", f"coffee:stories:{offset}:{page-1}"))
+    if len(rows)>4:
+        buttons.append(("Дальше →", f"coffee:stories:{offset}:{page+1}"))
+    buttons.append(("Текущая неделя" if offset=="1" else "Прошлая неделя",
+                    f"coffee:stories:{1-int(offset)}:0"))
+    await query.message.answer(text, reply_markup=menu(*buttons,("Кофе недели","coffee:open")))
 
 
 @router.callback_query(F.message.chat.type == ChatType.PRIVATE, F.data.in_({"photo:home","photo:add","photo:remove"}))
@@ -122,8 +206,9 @@ async def enqueue_social(pool):
             entries=await conn.fetch("""
                 SELECT e.telegram_id,e.display_name FROM coffee_entries c
                 JOIN employees e ON e.telegram_id=c.employee_id
-                WHERE c.week_start=$1 AND e.active
-            """,period)
+                WHERE c.week_start=$1 AND e.active AND c.story IS NOT NULL
+                  AND NOT c.employee_id=ANY($2::bigint[])
+            """,period,excluded_from_draw())
             winner=randomizer.choice(entries) if entries else None
             await conn.execute("UPDATE coffee_rounds SET drawn_at=now(),winner=$2 WHERE week_start=$1",
                                period,winner["telegram_id"] if winner else None)
@@ -132,7 +217,7 @@ async def enqueue_social(pool):
                     INSERT INTO team_notifications(event_key,recipient,body)
                     SELECT $1,e.telegram_id,$2 FROM employees e
                     WHERE e.active AND (e.role='admin' OR EXISTS (
-                        SELECT FROM coffee_entries c WHERE c.employee_id=e.telegram_id AND c.week_start=$3
+                        SELECT FROM coffee_entries c WHERE c.employee_id=e.telegram_id AND c.week_start=$3 AND c.story IS NOT NULL
                     )) ON CONFLICT DO NOTHING
                 """,f"coffee:draw:{period}",f"☕ Победитель «Кофе недели»: {winner['display_name']}. Напишите Кириллу, чтобы договориться о кофе в Вышке.",period)
         launched=await conn.fetchval("SELECT launched_on FROM daily_joke_launch WHERE singleton")
