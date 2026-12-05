@@ -23,6 +23,7 @@ rng = SystemRandom()
 class CommunityInput(StatesGroup):
     introduction = State()
     draft = State()
+    draft_photo = State()
 
 
 async def is_admin(pool, user):
@@ -37,7 +38,7 @@ def channel_url():
 
 async def show_community(message, pool, user):
     buttons = [
-        [InlineKeyboardButton(text="☕ Кофе с Кириллом", callback_data="community:coffee")],
+        [InlineKeyboardButton(text="☕ Кофе в Вышке", callback_data="community:coffee")],
         [InlineKeyboardButton(text="Я из расширенной команды", callback_data="community:join")],
     ]
     if await pool.fetchval("""
@@ -85,8 +86,8 @@ async def subscriber_coffee(query, pool):
     if who in excluded_from_draw():
         status = "Аккаунт организатора не участвует."
     await query.message.answer("☕ Кофе в Вышке. Раз в неделю в понедельник в 09:00 МСК бот случайно "
-        "выбирает одного участника за прошлую неделю. Можно забрать кофе или выпить его с Кириллом "
-        f"за разговором до 30 минут. Участие бесплатное. Победитель получит личное сообщение.\n\n{status}",
+        "выбирает одного участника за прошлую неделю. Приз — бесплатный кофе в Вышке. "
+        f"Победитель получит личное сообщение.\n\n{status}",
         reply_markup=menu(("Участвовать","community:enter"),("Выйти из розыгрыша","community:leave"),
                           ("О команде","community:home")))
 
@@ -109,7 +110,7 @@ async def start_community_input(query,state,pool):
             await query.message.answer("Предложения доступны команде и одобренным участникам расширенной команды.")
             return
         await state.set_state(CommunityInput.draft)
-        text="Пришлите текст поста до 1200 символов. Это предложение для публикации в канале. Редактор сначала увидит предпросмотр."
+        text="Пришлите текст до 1200 символов или одно фото с подписью от 5 до 1024 символов. Это предложение для публикации в канале. Редактор сначала увидит предпросмотр."
     else:
         if await pool.fetchval("SELECT approved FROM community_collaborators WHERE telegram_id=$1",who):
             await query.message.answer("Вы уже в расширенной команде.", reply_markup=menu(("Предложить пост","community:draft")))
@@ -164,8 +165,8 @@ async def editor(queue,pool):
 
 
 @router.callback_query(F.message.chat.type == ChatType.PRIVATE,
-                       F.data.regexp(r"^community:(person|approve|post|publish|reject):\d{1,18}$"))
-async def editor_action(query,pool,bot):
+                       F.data.regexp(r"^community:(person|approve|post|publish|reject|photo):\d{1,18}$"))
+async def editor_action(query,pool,bot,state):
     await query.answer()
     if not await is_admin(pool,query.from_user.id):
         return
@@ -188,13 +189,20 @@ async def editor_action(query,pool,bot):
                 log.info("Could not deliver collaborator approval notice")
         await query.message.answer("Заявка одобрена." if changed else "Заявка уже обработана.")
     elif action=="post":
+        await show_draft(query.message,pool,identifier)
+    elif action=="photo":
         body=await pool.fetchval("""
             SELECT body FROM community_drafts WHERE id=$1 AND published_at IS NULL AND rejected_at IS NULL
         """,identifier)
-        if body:
-            await query.message.answer("Предпросмотр поста\n\n"+body,reply_markup=menu(
-                ("Опубликовать в канале",f"community:publish:{identifier}"),("Отклонить",f"community:reject:{identifier}"),
-                ("Назад","community:review")))
+        if body is None:
+            await query.message.answer("Черновик уже обработан.")
+        elif len(body)>1024:
+            await query.message.answer("Подпись к фото может быть не длиннее 1024 символов. Попросите автора прислать короткий черновик.")
+        else:
+            await state.set_data({"draft_id":identifier})
+            await state.set_state(CommunityInput.draft_photo)
+            await query.message.answer("Пришлите одно фото. Текст черновика сохранится.",
+                                       reply_markup=menu(("Отмена","community:cancel")))
     elif action=="reject":
         result=await pool.fetchval("""
             UPDATE community_drafts SET rejected_at=now() WHERE id=$1 AND published_at IS NULL
@@ -208,15 +216,18 @@ async def editor_action(query,pool,bot):
             return
         target=int(channel) if channel.lstrip("-").isdigit() else channel
         async with pool.acquire() as conn, conn.transaction():
-            body=await conn.fetchval("""
-                SELECT body FROM community_drafts WHERE id=$1 AND published_at IS NULL
+            row=await conn.fetchrow("""
+                SELECT body,photo_file_id FROM community_drafts WHERE id=$1 AND published_at IS NULL
                 AND rejected_at IS NULL FOR UPDATE
             """,identifier)
-            if not body:
+            if not row:
                 await query.message.answer("Черновик уже обработан.")
                 return
             try:
-                await bot.send_message(target,body)
+                if row["photo_file_id"]:
+                    await bot.send_photo(target,row["photo_file_id"],caption=row["body"])
+                else:
+                    await bot.send_message(target,row["body"])
             except TelegramAPIError:
                 await query.message.answer("Не удалось опубликовать пост. Проверьте права бота в канале.")
                 return
@@ -247,8 +258,7 @@ async def draw_community_coffee(bot,pool):
     """)
     for row in pending:
         try:
-            await bot.send_message(row["winner"],"☕ Вы выиграли кофе в Вышке! Можно забрать кофе или договориться "
-                                               "о разговоре с Кириллом до 30 минут. Напишите команде через канал.")
+            await bot.send_message(row["winner"],"☕ Вы выиграли кофе в Вышке! Напишите команде через канал, чтобы договориться, где забрать приз.")
         except TelegramForbiddenError:
             log.info("Community coffee winner blocked the bot")
         except TelegramAPIError:
@@ -256,3 +266,55 @@ async def draw_community_coffee(bot,pool):
                                row["week_start"])
             continue
         await pool.execute("UPDATE community_coffee_draws SET notified_at=now() WHERE week_start=$1",row["week_start"])
+
+
+async def show_draft(message,pool,identifier):
+    row=await pool.fetchrow("""
+        SELECT body,photo_file_id FROM community_drafts
+        WHERE id=$1 AND published_at IS NULL AND rejected_at IS NULL
+    """,identifier)
+    if not row:
+        await message.answer("Черновик уже обработан.")
+        return
+    keys=menu(("Опубликовать в канале",f"community:publish:{identifier}"),
+              ("Добавить или заменить фото",f"community:photo:{identifier}"),
+              ("Отклонить",f"community:reject:{identifier}"),("Назад","community:review"))
+    if row["photo_file_id"]:
+        await message.answer_photo(row["photo_file_id"],caption=row["body"],reply_markup=keys)
+    else:
+        await message.answer("Предпросмотр поста\n\n"+row["body"],reply_markup=keys)
+
+
+@router.message(CommunityInput.draft, F.chat.type == ChatType.PRIVATE, F.photo)
+async def photo_draft(message,state,pool):
+    body=(message.caption or "").strip()
+    if not 5 <= len(body) <= 1024:
+        await message.answer("Пришлите фото с подписью длиной от 5 до 1024 символов.",
+                             reply_markup=menu(("Отмена","community:cancel")))
+        return
+    draft=await pool.fetchval("""
+        INSERT INTO community_drafts(author_id,body,photo_file_id)
+        SELECT $1,$2,$3 WHERE EXISTS(SELECT FROM employees WHERE telegram_id=$1 AND active)
+            OR EXISTS(SELECT FROM community_collaborators WHERE telegram_id=$1 AND approved)
+        RETURNING id
+    """,message.from_user.id,body,message.photo[-1].file_id)
+    await state.clear()
+    await message.answer(f"Черновик №{draft} с фото отправлен редактору." if draft else "Сейчас у вас нет доступа к редакции.",
+                         reply_markup=menu(("О команде","community:home")))
+
+
+@router.message(CommunityInput.draft_photo, F.chat.type == ChatType.PRIVATE, F.photo)
+async def editor_photo(message,state,pool):
+    if not await is_admin(pool,message.from_user.id):
+        await state.clear()
+        return
+    draft=(await state.get_data())["draft_id"]
+    saved=await pool.fetchval("""
+        UPDATE community_drafts SET photo_file_id=$2 WHERE id=$1
+        AND published_at IS NULL AND rejected_at IS NULL AND char_length(body)<=1024 RETURNING id
+    """,draft,message.photo[-1].file_id)
+    await state.clear()
+    if saved:
+        await show_draft(message,pool,draft)
+    else:
+        await message.answer("Черновик уже обработан или его текст слишком длинный для подписи.")
