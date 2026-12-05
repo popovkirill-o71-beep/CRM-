@@ -25,6 +25,7 @@ from pypdf.errors import PdfReadError
 
 from bot.storage import extract_text, import_legacy, open_database
 from bot.reporting import format_export
+from bot.weekly_tasks import router as weekly_tasks_router
 from bot.study_export import export_enabled, export_study_row
 from bot.ai_summary import MAX_INPUT, ai_enabled, summarize
 from bot.helpdesk import BY_ID, MAX_QUESTION, TOPICS, find_topics, qwen_answer
@@ -701,7 +702,9 @@ async def my_steps(query, pool):
         ORDER BY due_on NULLS LAST, day DESC, id DESC LIMIT 9 OFFSET $2
     """, query.from_user.id, page * 8)
     lines = ["✅ Мои следующие шаги"]
-    choices = []
+    choices = [("Задачи на неделю", f"wt:list:{query.from_user.id}:0:0")]
+    if await authorized(query, pool) in {"admin", "lead"}:
+        choices.append(("Задачи сотрудников", "wt:team:0"))
     for index, row in enumerate(rows[:8], 1):
         due = row["due_on"]
         when = f"{due:%d.%m.%Y}" if due else "без срока"
@@ -2643,6 +2646,7 @@ async def main():
     pool = await open_database(admin)
     storage = RedisStorage.from_url(os.environ["REDIS_URL"])
     dispatcher = Dispatcher(storage=storage, events_isolation=storage.create_isolation())
+    dispatcher.include_router(weekly_tasks_router)
     dispatcher.include_router(router)
     try:
         if legacy := os.getenv("LEGACY_DB"):
