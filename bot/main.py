@@ -29,6 +29,8 @@ from bot.weekly_tasks import router as weekly_tasks_router
 from bot.daily_joke import router as daily_joke_router
 from bot.team_social import router as team_social_router
 from bot.community import router as community_router, show_community
+from bot.engagement import router as engagement_router
+from bot.admin_notices import admin_recipients, notify_admins
 from bot.team_meetings import notification_worker, router as team_meetings_router
 from bot.study_export import export_enabled, export_study_row
 from bot.ai_summary import MAX_INPUT, ai_enabled, summarize
@@ -145,6 +147,7 @@ async def send_home(send):
         ("📅 Общие встречи", "tm:home"), ("😄 Шутка дня", "joke:open"),
         ("☕ Кофе недели", "coffee:open"), ("📸 Фото дня", "photo:home"),
         ("О команде и канале", "community:home"),
+        ("Сегодня", "eng:today"), ("Команда", "eng:home"),
         ("📎 Материалы", "materials:0"), ("❓ Помощь", "helpdesk"),
     ]
     if RESERVATIONS_ENABLED:
@@ -331,10 +334,8 @@ async def save_registration(message, user_id, state, pool, bot, admin, role, tea
     if saved is None:
         await message.answer("Заявка уже подана.")
         return
-    try:
-        await bot.send_message(admin, f"Заявка в CRM\n{data['display_name']} · {team_role or ROLE_NAMES[role]}\n{data['stream']}",
-                               reply_markup=request_actions(user_id))
-    except TelegramAPIError:
+    if not await notify_admins(bot, pool, admin, f"Заявка в CRM\n{data['display_name']} · {team_role or ROLE_NAMES[role]}\n{data['stream']}",
+                                reply_markup=request_actions(user_id)):
         await message.answer("Заявка сохранена. Администратор увидит её в разделе «Заявки на доступ».")
         return
     await message.answer("Заявка отправлена. Доступ откроется после одобрения.")
@@ -421,7 +422,7 @@ async def profile_command(message, pool):
 async def show_profile(message, user, role, pool):
     row = await pool.fetchrow("SELECT display_name,stream,team_role FROM employees WHERE telegram_id=$1", user.id)
     choices = (("📋 Заявки на доступ", "access_requests"), ("👥 Сотрудники", "employees:0"),
-               ("😄 Статистика шутки дня", "joke:stats"),
+               ("😄 Статистика шутки дня", "joke:stats"), ("Предложения шуток", "eng:jokes"),
                ("💬 Очередь обратной связи", "fb_queue:pending:0"),
                ("📊 Сводка за неделю", "weekly_report"), ("📈 Метрики пилота", "pilot_metrics"),
                ("📥 Импорт партнёров", "partner_import")) if role == "admin" else ()
@@ -755,6 +756,7 @@ async def open_step(query, pool):
         ("⏰ Отложить на день", f"task_delay:{meeting_id}:1:{revision}"),
         ("⏰ Отложить на 3 дня", f"task_delay:{meeting_id}:3:{revision}"),
         ("⏰ Отложить на неделю", f"task_delay:{meeting_id}:7:{revision}"),
+        ("Жду ответа", f"eng:wait:{meeting_id}"),
         ("📄 Открыть встречу", f"m:{meeting_id}"),
     ]
     await show_archive_screen(query.message, f"{row['title']}\n\n{row['next_step']}\nСрок: {due}", keyboard(*choices))
@@ -793,7 +795,7 @@ async def change_followup(pool, meeting_id, user_id, delay_days=None, previous_d
               AND NULLIF(btrim(next_step), '') IS NOT NULL RETURNING due_on
         """, meeting_id, user_id)
     return await pool.fetchrow("""
-        UPDATE meetings SET due_on=GREATEST(due_on, $3::date) + $4::integer, reminded_at=NULL
+        UPDATE meetings SET due_on=GREATEST(due_on, $3::date) + $4::integer, reminded_at=NULL, waiting_until=NULL
         WHERE id=$1 AND author_id=$2 AND deleted_at IS NULL AND completed_at IS NULL
           AND due_on IS NOT DISTINCT FROM $5::date
           AND NULLIF(btrim(next_step), '') IS NOT NULL RETURNING due_on
@@ -856,10 +858,9 @@ async def feedback_submit(message, state: FSMContext, pool, bot: Bot, admin):
     feedback_id = row["id"]
     await message.answer(f"Обращение №{feedback_id} отправлено на рассмотрение.",
                          reply_markup=keyboard(("Мои обращения", "fb_mine:0")))
-    with suppress(TelegramAPIError):
-        await bot.send_message(admin, f"💬 Обращение №{feedback_id} · {FEEDBACK_KINDS[kind]}\n"
-                               f"От: {message.from_user.full_name}\n\n{description}",
-                               reply_markup=keyboard(("Рассмотреть", f"fb_review:{feedback_id}")))
+    await notify_admins(bot, pool, admin, f"💬 Обращение №{feedback_id} · {FEEDBACK_KINDS[kind]}\n"
+                        f"От: {message.from_user.full_name}\n\n{description}",
+                        reply_markup=keyboard(("Рассмотреть", f"fb_review:{feedback_id}")))
 
 
 @router.callback_query(F.data.regexp(r"^fb_mine:[0-9]{1,9}$"))
@@ -2290,7 +2291,8 @@ async def save(query, state: FSMContext, pool, bot: Bot, admin):
             return
     await state.clear()
     await forget_draft(state, data["source_key"])
-    recipients = {admin}
+    admin_targets = await admin_recipients(pool, admin)
+    recipients = set(admin_targets)
     if not data.get("confidential") and data["stream"] != "Вся команда":
         leads = await pool.fetch("SELECT telegram_id FROM employees WHERE active AND role='lead' AND stream=$1",
                                  data["stream"])
@@ -2301,7 +2303,7 @@ async def save(query, state: FSMContext, pool, bot: Bot, admin):
                                     caption=f"Встреча: {data.get('partner_name') or data['stream']} — {day} — {query.from_user.full_name}\n{data['title']}\n{text[:250]}\nСледующий шаг: {(data.get('next_step') or '—')[:160]}",
                                     reply_markup=keyboard(("Открыть", f"m:{meeting_id}")))
         except TelegramAPIError:
-            if recipient == admin:
+            if recipient in admin_targets:
                 await query.message.answer("Встреча сохранена. Уведомление руководителю не доставлено.")
     await query.message.answer("Встреча сохранена.", reply_markup=keyboard(("Открыть", f"m:{meeting_id}")))
 
@@ -2663,6 +2665,7 @@ async def main():
     pool = await open_database(admin)
     storage = RedisStorage.from_url(os.environ["REDIS_URL"])
     dispatcher = Dispatcher(storage=storage, events_isolation=storage.create_isolation())
+    dispatcher.include_router(engagement_router)
     dispatcher.include_router(community_router)
     dispatcher.include_router(team_social_router)
     dispatcher.include_router(daily_joke_router)

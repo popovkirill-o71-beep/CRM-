@@ -3,6 +3,7 @@ import datetime as dt
 import logging
 
 from aiogram.exceptions import TelegramAPIError
+from bot.admin_notices import notify_admins
 
 
 MOSCOW = dt.timezone(dt.timedelta(hours=3))
@@ -13,7 +14,7 @@ async def send_due(bot, pool, now):
         return
     meetings = await pool.fetch("""
         SELECT id FROM meetings
-        WHERE due_on <= $1 AND reminded_at IS NULL AND deleted_at IS NULL
+        WHERE COALESCE(waiting_until,due_on) <= $1 AND reminded_at IS NULL AND deleted_at IS NULL
           AND next_step IS NOT NULL AND completed_at IS NULL
         ORDER BY due_on, id
     """, now.date())
@@ -22,13 +23,15 @@ async def send_due(bot, pool, now):
             row = await conn.fetchrow("""
                 SELECT m.* FROM meetings m JOIN employees e ON m.author_id=e.telegram_id
                 WHERE m.id=$1 AND e.active AND m.reminded_at IS NULL AND m.deleted_at IS NULL
-                  AND m.completed_at IS NULL AND m.next_step IS NOT NULL AND m.due_on <= $2
+                  AND m.completed_at IS NULL AND m.next_step IS NOT NULL AND COALESCE(m.waiting_until,m.due_on) <= $2
                 FOR UPDATE OF m SKIP LOCKED
             """, meeting["id"], now.date())
             if not row:
                 continue
             try:
-                await bot.send_message(row["author_id"], f"📌 {row['title']}\n{row['due_on']} · {row['next_step']}")
+                when = row["waiting_until"] or row["due_on"]
+                prefix = "Пора проверить ответ партнёра" if row["waiting_until"] else "Срок следующего шага"
+                await bot.send_message(row["author_id"], f"📌 {prefix}: {row['title']}\n{when} · {row['next_step']}")
             except TelegramAPIError:
                 logging.warning("Не удалось отправить напоминание для встречи %s", row["id"])
                 continue
@@ -86,7 +89,8 @@ async def send_weekly_report(bot, pool, admin, now):
             ON CONFLICT DO NOTHING RETURNING week_start
         """, start)
         if inserted:
-            await bot.send_message(admin, await weekly_report(conn, start, friday))
+            if not await notify_admins(bot, conn, admin, await weekly_report(conn, start, friday)):
+                await conn.execute("DELETE FROM weekly_reports WHERE week_start=$1", start)
 
 
 async def send_partner_inactivity(bot, pool, now):

@@ -14,6 +14,7 @@ from bot.weekly_tasks import menu
 from bot.daily_joke import enqueue_jokes, jokes_menu
 from bot.team_social import coffee_menu, enqueue_social
 from bot.community import draw_community_coffee
+from bot.engagement import enqueue_engagement, engagement_notice_menu
 
 router = Router(name="team_meetings")
 MOSCOW = ZoneInfo("Europe/Moscow")
@@ -272,7 +273,8 @@ async def notification_worker(bot, pool):
                     if row["photo_file_id"]:
                         await bot.send_photo(row["recipient"], row["photo_file_id"], caption=row["body"])
                     else:
-                        markup = jokes_menu() if key.startswith("joke:") else coffee_menu() if key.startswith("coffee:") else None
+                        markup = (jokes_menu() if key.startswith("joke:") else coffee_menu() if key.startswith("coffee:")
+                                  else engagement_notice_menu(key) if key.startswith("eng:") else None)
                         await bot.send_message(row["recipient"], row["body"], reply_markup=markup)
                 except TelegramRetryAfter:
                     break
@@ -292,4 +294,8 @@ async def notification_worker(bot, pool):
             await draw_community_coffee(bot, pool)
         except Exception:
             log.exception("Community coffee worker failed")
+        try:
+            await enqueue_engagement(pool, datetime.now(MOSCOW))
+        except Exception:
+            log.exception("Daily engagement queue failed")
         await asyncio.sleep(30)

@@ -46,6 +46,7 @@ async def show_community(message, pool, user):
             OR EXISTS(SELECT 1 FROM community_collaborators WHERE approved AND telegram_id=$1)
     """,user):
         buttons.append([InlineKeyboardButton(text="Предложить пост", callback_data="community:draft")])
+        buttons.append([InlineKeyboardButton(text="Знакомство для канала", callback_data="eng:new:intro")])
     if await is_admin(pool, user):
         buttons.append([InlineKeyboardButton(text="Редакция и заявки", callback_data="community:review")])
     if link := channel_url():
@@ -165,7 +166,7 @@ async def editor(queue,pool):
 
 
 @router.callback_query(F.message.chat.type == ChatType.PRIVATE,
-                       F.data.regexp(r"^community:(person|approve|post|publish|reject|photo):\d{1,18}$"))
+                       F.data.regexp(r"^community:(person|approve|post|publish|reject|photo|teamnews):\d{1,18}$"))
 async def editor_action(query,pool,bot,state):
     await query.answer()
     if not await is_admin(pool,query.from_user.id):
@@ -203,6 +204,12 @@ async def editor_action(query,pool,bot,state):
             await state.set_state(CommunityInput.draft_photo)
             await query.message.answer("Пришлите одно фото. Текст черновика сохранится.",
                                        reply_markup=menu(("Отмена","community:cancel")))
+    elif action=="teamnews":
+        result=await pool.fetchval("""
+            UPDATE community_drafts SET approved_at=COALESCE(approved_at,now()) WHERE id=$1
+            AND editorial_kind='hse' AND rejected_at IS NULL RETURNING id
+        """,identifier)
+        await query.message.answer("Новость видна сотрудникам в разделе HSE Fest." if result else "Новость недоступна.")
     elif action=="reject":
         result=await pool.fetchval("""
             UPDATE community_drafts SET rejected_at=now() WHERE id=$1 AND published_at IS NULL
@@ -270,15 +277,17 @@ async def draw_community_coffee(bot,pool):
 
 async def show_draft(message,pool,identifier):
     row=await pool.fetchrow("""
-        SELECT body,photo_file_id FROM community_drafts
+        SELECT body,photo_file_id,editorial_kind FROM community_drafts
         WHERE id=$1 AND published_at IS NULL AND rejected_at IS NULL
     """,identifier)
     if not row:
         await message.answer("Черновик уже обработан.")
         return
-    keys=menu(("Опубликовать в канале",f"community:publish:{identifier}"),
-              ("Добавить или заменить фото",f"community:photo:{identifier}"),
-              ("Отклонить",f"community:reject:{identifier}"),("Назад","community:review"))
+    choices=[("Опубликовать в канале",f"community:publish:{identifier}"),
+             ("Добавить или заменить фото",f"community:photo:{identifier}")]
+    if row["editorial_kind"]=="hse":
+        choices.append(("Показать новость команде",f"community:teamnews:{identifier}"))
+    keys=menu(*choices,("Отклонить",f"community:reject:{identifier}"),("Назад","community:review"))
     if row["photo_file_id"]:
         await message.answer_photo(row["photo_file_id"],caption=row["body"],reply_markup=keys)
     else:

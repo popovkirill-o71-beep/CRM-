@@ -147,7 +147,8 @@ async def task_done(query, pool):
     await query.answer()
     _, _, task_id, done = query.data.split(":")
     result = await pool.fetchval(f"""
-        UPDATE weekly_tasks task SET done=$3, skipped_reason=NULL, updated_at=now()
+        UPDATE weekly_tasks task SET done=$3, skipped_reason=NULL, updated_at=now(),
+            completed_at=CASE WHEN $3 THEN COALESCE(task.completed_at,now()) ELSE NULL END
         FROM employees actor, employees target
         WHERE task.id=$2 AND actor.telegram_id=$1 AND actor.active
           AND target.telegram_id=task.employee_id AND target.active
