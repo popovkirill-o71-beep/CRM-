@@ -26,6 +26,7 @@ from pypdf.errors import PdfReadError
 from bot.storage import extract_text, import_legacy, open_database
 from bot.reporting import format_export
 from bot.weekly_tasks import router as weekly_tasks_router
+from bot.team_meetings import notification_worker, router as team_meetings_router
 from bot.study_export import export_enabled, export_study_row
 from bot.ai_summary import MAX_INPUT, ai_enabled, summarize
 from bot.helpdesk import BY_ID, MAX_QUESTION, TOPICS, find_topics, qwen_answer
@@ -138,6 +139,7 @@ async def send_home(send):
     choices = [
         ("📝 Новая встреча", "new_meeting"), ("📂 Архив", "archive:0"),
         ("🤝 Партнёры", "partners"), ("✅ Мои задачи", "my_steps:0"),
+        ("📅 Общие встречи", "tm:home"),
         ("📎 Материалы", "materials:0"), ("❓ Помощь", "helpdesk"),
     ]
     if RESERVATIONS_ENABLED:
@@ -2646,6 +2648,7 @@ async def main():
     pool = await open_database(admin)
     storage = RedisStorage.from_url(os.environ["REDIS_URL"])
     dispatcher = Dispatcher(storage=storage, events_isolation=storage.create_isolation())
+    dispatcher.include_router(team_meetings_router)
     dispatcher.include_router(weekly_tasks_router)
     dispatcher.include_router(router)
     try:
@@ -2660,13 +2663,14 @@ async def main():
                 ], scope=BotCommandScopeAllPrivateChats())
             ready.touch()
             task = asyncio.create_task(reminders(bot, pool, admin))
+            notifications = asyncio.create_task(notification_worker(bot, pool))
             try:
                 await dispatcher.start_polling(bot, pool=pool, admin=admin, close_bot_session=False,
                                                reservation_days=int(os.environ.get("RESERVATION_DAYS", "14")))
             finally:
                 task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await task
+                notifications.cancel()
+                await asyncio.gather(task, notifications, return_exceptions=True)
     finally:
         ready.unlink(missing_ok=True)
         await pool.close()

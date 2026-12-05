@@ -1,5 +1,6 @@
 """Weekly assignments, separate from meeting follow-ups."""
 from datetime import date, datetime, timedelta
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from aiogram import F, Router
@@ -21,6 +22,7 @@ MANAGER = """
 
 class WeeklyInput(StatesGroup):
     text = State()
+    skip = State()
 
 
 def monday(offset):
@@ -49,7 +51,7 @@ async def display(message, pool, actor, target, week, page):
         await message.answer("Нет доступа к задачам этого сотрудника.")
         return
     rows = await pool.fetch("""
-        SELECT id, description, done FROM weekly_tasks
+        SELECT id, description, done, skipped_reason FROM weekly_tasks
         WHERE employee_id=$1 AND week_start=$2
         ORDER BY done, id LIMIT 9 OFFSET $3
     """, target, monday(week), page * PAGE)
@@ -58,7 +60,7 @@ async def display(message, pool, actor, target, week, page):
         return
     start = monday(week)
     actions = [
-        (("✓ " if row["done"] else "○ ") + row["description"][:48], f"wt:item:{row['id']}")
+        (("✓ " if row["done"] else "↷ " if row["skipped_reason"] else "○ ") + row["description"][:48], f"wt:item:{row['id']}")
         for row in rows[:PAGE]
     ]
     if await allowed(pool, actor, target):
@@ -128,10 +130,14 @@ async def task_item(query, pool):
         return
     buttons = [("Вернуть в работу" if row["done"] else "Выполнено",
                 f"wt:done:{task_id}:{int(not row['done'])}")]
+    if row["employee_id"] == query.from_user.id and not row["done"] and not row["skipped_reason"]:
+        buttons.append(("Пропустить и уведомить", f"wt:skip:{task_id}"))
+    if row["skipped_reason"]:
+        buttons[0] = ("Вернуть в работу", f"wt:done:{task_id}:0")
     if row["can_edit"]:
         buttons.append(("Изменить текст", f"wt:edit:{task_id}"))
     buttons.append(("К недельным задачам", f"wt:list:{row['employee_id']}:0:0"))
-    status = "Выполнена" if row["done"] else "Открыта"
+    status = "Выполнена" if row["done"] else f"Пропущена: {row['skipped_reason']}" if row["skipped_reason"] else "Открыта"
     await query.message.answer(f"{status}\n{row['description']}", reply_markup=menu(*buttons))
 
 
@@ -141,7 +147,7 @@ async def task_done(query, pool):
     await query.answer()
     _, _, task_id, done = query.data.split(":")
     result = await pool.fetchval(f"""
-        UPDATE weekly_tasks task SET done=$3, updated_at=now()
+        UPDATE weekly_tasks task SET done=$3, skipped_reason=NULL, updated_at=now()
         FROM employees actor, employees target
         WHERE task.id=$2 AND actor.telegram_id=$1 AND actor.active
           AND target.telegram_id=task.employee_id AND target.active
@@ -177,7 +183,7 @@ async def start_input(query, state, pool):
 @router.callback_query(F.message.chat.type == ChatType.PRIVATE, F.data == "wt:cancel")
 async def cancel_input(query, state):
     await query.answer()
-    if await state.get_state() == WeeklyInput.text.state:
+    if await state.get_state() in {WeeklyInput.text.state, WeeklyInput.skip.state}:
         await state.clear()
     await query.message.answer("Ввод отменён.", reply_markup=menu(("Мои задачи", "my_steps:0")))
 
@@ -215,3 +221,56 @@ async def save_input(message, state, pool):
         await message.answer("Задача сохранена.", reply_markup=menu(("Открыть задачу", f"wt:item:{row['id']}")))
     else:
         await message.answer("Права изменились. Задача не сохранена.")
+
+
+@router.callback_query(F.message.chat.type == ChatType.PRIVATE, F.data.regexp(r"^wt:skip:\d{1,18}$"))
+async def start_skip(query, state, pool):
+    await query.answer()
+    task_id = int(query.data.rsplit(":", 1)[1])
+    row = await item(pool, query.from_user.id, task_id)
+    if not row or row["employee_id"] != query.from_user.id or row["done"] or row["skipped_reason"]:
+        await query.message.answer("Эту задачу нельзя отметить как пропущенную.")
+        return
+    await state.set_data({"task_id": task_id})
+    await state.set_state(WeeklyInput.skip)
+    await query.message.answer("Напишите причину или выберите «Без подробностей». Администраторы и тимлид вашего направления получат уведомление.",
+                               reply_markup=menu(("Без подробностей", "wt:skip_private"), ("Отмена", "wt:cancel")))
+
+
+async def record_skip(message, actor_id, reason, state, pool):
+    task_id = (await state.get_data()).get("task_id")
+    async with pool.acquire() as conn, conn.transaction():
+        row = await conn.fetchrow("""
+            UPDATE weekly_tasks task SET skipped_reason=$3, updated_at=now()
+            FROM employees employee
+            WHERE task.id=$2 AND task.employee_id=$1 AND employee.telegram_id=$1
+              AND employee.active AND NOT task.done AND task.skipped_reason IS NULL
+            RETURNING task.description, employee.display_name, employee.stream
+        """, actor_id, task_id, reason)
+        if row:
+            notice = f"{row['display_name']} пропускает задачу «{row['description']}». Причина: {reason}."
+            await conn.execute("""
+                INSERT INTO team_notifications(event_key,recipient,body)
+                SELECT $1,telegram_id,$2 FROM employees WHERE active AND telegram_id<>$4 AND (
+                    role='admin' OR (role='lead' AND stream=$3 AND stream NOT IN ('','Другое')))
+                ON CONFLICT DO NOTHING
+            """, f"skip:{task_id}:{uuid4().hex}", notice, row["stream"], actor_id)
+    await state.clear()
+    await message.answer("Пропуск отмечен. Уведомление поставлено в очередь."
+                         if row else "Задача уже закрыта или недоступна.")
+
+
+@router.callback_query(StateFilter(WeeklyInput.skip), F.message.chat.type == ChatType.PRIVATE,
+                       F.data == "wt:skip_private")
+async def skip_private(query, state, pool):
+    await query.answer()
+    await record_skip(query.message, query.from_user.id, "Без подробностей", state, pool)
+
+
+@router.message(StateFilter(WeeklyInput.skip), F.chat.type == ChatType.PRIVATE, F.text)
+async def skip_with_reason(message, state, pool):
+    reason = message.text.strip()
+    if not reason or len(reason) > 200 or reason.startswith("/"):
+        await message.answer("Укажите до 200 символов или нажмите «Без подробностей».")
+        return
+    await record_skip(message, message.from_user.id, reason, state, pool)
