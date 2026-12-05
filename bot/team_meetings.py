@@ -11,6 +11,7 @@ from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter, Teleg
 from aiogram.fsm.state import State, StatesGroup
 
 from bot.weekly_tasks import menu
+from bot.daily_joke import enqueue_jokes, jokes_menu
 
 router = Router(name="team_meetings")
 MOSCOW = ZoneInfo("Europe/Moscow")
@@ -239,6 +240,7 @@ async def cancel_meeting(query, state):
 async def notification_worker(bot, pool):
     while True:
         try:
+            await enqueue_jokes(pool)
             now = datetime.now(MOSCOW)
             rows = await pool.fetch("""
                 SELECT id,title,audience,starts_at,weekday,local_time FROM team_meetings
@@ -255,11 +257,16 @@ async def notification_worker(bot, pool):
             pending = await pool.fetch("""
                 SELECT n.event_key,n.recipient,n.body FROM team_notifications n
                 JOIN employees e ON e.telegram_id=n.recipient AND e.active
-                WHERE n.sent_at IS NULL AND n.due_at<=now() ORDER BY n.due_at LIMIT 60
-            """)
+                WHERE n.sent_at IS NULL AND n.due_at<=now()
+                  AND (n.event_key NOT LIKE 'joke:daily:%' OR (
+                      n.event_key=$1 AND EXISTS (SELECT 1 FROM daily_joke_subscriptions s
+                                                WHERE s.employee_id=n.recipient AND s.enabled)
+                  )) ORDER BY n.due_at LIMIT 60
+            """, f"joke:daily:{now.date().isoformat()}")
             for row in pending:
                 try:
-                    await bot.send_message(row["recipient"], row["body"])
+                    markup = jokes_menu() if row["event_key"].startswith("joke:") else None
+                    await bot.send_message(row["recipient"], row["body"], reply_markup=markup)
                 except TelegramRetryAfter:
                     break
                 except TelegramForbiddenError:

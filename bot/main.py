@@ -26,6 +26,7 @@ from pypdf.errors import PdfReadError
 from bot.storage import extract_text, import_legacy, open_database
 from bot.reporting import format_export
 from bot.weekly_tasks import router as weekly_tasks_router
+from bot.daily_joke import router as daily_joke_router
 from bot.team_meetings import notification_worker, router as team_meetings_router
 from bot.study_export import export_enabled, export_study_row
 from bot.ai_summary import MAX_INPUT, ai_enabled, summarize
@@ -139,7 +140,7 @@ async def send_home(send):
     choices = [
         ("📝 Новая встреча", "new_meeting"), ("📂 Архив", "archive:0"),
         ("🤝 Партнёры", "partners"), ("✅ Мои задачи", "my_steps:0"),
-        ("📅 Общие встречи", "tm:home"),
+        ("📅 Общие встречи", "tm:home"), ("😄 Шутка дня", "joke:open"),
         ("📎 Материалы", "materials:0"), ("❓ Помощь", "helpdesk"),
     ]
     if RESERVATIONS_ENABLED:
@@ -412,6 +413,7 @@ async def profile_command(message, pool):
 async def show_profile(message, user, role, pool):
     row = await pool.fetchrow("SELECT display_name,stream,team_role FROM employees WHERE telegram_id=$1", user.id)
     choices = (("📋 Заявки на доступ", "access_requests"), ("👥 Сотрудники", "employees:0"),
+               ("😄 Статистика шутки дня", "joke:stats"),
                ("💬 Очередь обратной связи", "fb_queue:pending:0"),
                ("📊 Сводка за неделю", "weekly_report"), ("📈 Метрики пилота", "pilot_metrics"),
                ("📥 Импорт партнёров", "partner_import")) if role == "admin" else ()
@@ -2653,6 +2655,7 @@ async def main():
     pool = await open_database(admin)
     storage = RedisStorage.from_url(os.environ["REDIS_URL"])
     dispatcher = Dispatcher(storage=storage, events_isolation=storage.create_isolation())
+    dispatcher.include_router(daily_joke_router)
     dispatcher.include_router(team_meetings_router)
     dispatcher.include_router(weekly_tasks_router)
     dispatcher.include_router(router)
