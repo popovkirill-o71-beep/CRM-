@@ -790,7 +790,7 @@ async def change_followup(pool, meeting_id, user_id, delay_days=None, previous_d
     """, meeting_id, user_id, today(), delay_days, previous_due)
 
 
-FEEDBACK_KINDS = {"bug": "Ошибка", "idea": "Улучшение"}
+FEEDBACK_KINDS = {"bug": "Ошибка", "idea": "Улучшение", "kirill": "О Кирилле", "team": "О работе команды"}
 FEEDBACK_STATUSES = {"pending": "На рассмотрении", "approved": "Одобрено", "rejected": "Отклонено",
                      "working": "В работе", "done": "Готово"}
 
@@ -803,10 +803,11 @@ async def feedback_menu(query, state: FSMContext, pool):
     await state.clear()
     await show_archive_screen(query.message, "💬 Обратная связь\nЧто хотите сообщить?", keyboard(
         ("🐞 Сообщить об ошибке", "fb_new:bug"), ("💡 Предложить улучшение", "fb_new:idea"),
+        ("О Кирилле", "fb_new:kirill"), ("О работе команды", "fb_new:team"),
         ("Мои обращения", "fb_mine:0")))
 
 
-@router.callback_query(F.data.in_({"fb_new:bug", "fb_new:idea"}))
+@router.callback_query(F.data.in_({f"fb_new:{kind}" for kind in FEEDBACK_KINDS}))
 async def feedback_begin(query, state: FSMContext, pool):
     await query.answer()
     if not await authorized(query, pool):
@@ -815,8 +816,12 @@ async def feedback_begin(query, state: FSMContext, pool):
     await state.clear()
     await state.set_state(Feedback.description)
     await state.update_data(feedback_kind=kind)
-    prompt = ("Опишите, что сделали, что ожидали и что произошло." if kind == "bug"
-              else "Опишите, что изменить и как это поможет в работе.")
+    prompt = {
+        "bug": "Опишите, что сделали, что ожидали и что произошло.",
+        "idea": "Опишите, что изменить и как это поможет в работе.",
+        "kirill": "Расскажите, что в работе Кирилла вам помогает и что можно улучшить. Обращение не анонимное: администраторы увидят ваше имя и текст.",
+        "team": "Расскажите, что в работе команды получается и что стоит изменить. Обращение не анонимное: администраторы увидят ваше имя и текст.",
+    }[kind]
     await show_archive_screen(query.message, prompt + "\nДо 2 000 символов одним сообщением.",
                               keyboard(("← Отмена", "feedback")))
 
