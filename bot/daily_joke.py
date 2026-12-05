@@ -9,28 +9,20 @@ from bot.weekly_tasks import menu
 router = Router(name="daily_joke")
 MOSCOW = ZoneInfo("Europe/Moscow")
 JOKES = (
-    "Поставил задаче срок «вчера». Впервые дедлайн наступил раньше постановки задачи.",
-    "Самая короткая встреча: «Могли бы это обсудить письмом?» — «Да».",
-    "У списка дел есть удивительное свойство: чем аккуратнее его сортируешь, тем позже начинаешь делать.",
-    "Календарь предложил найти свободное окно. Показал субботу. Мы оба сделали вид, что не заметили.",
-    "Как понять, что задача большая? Сначала появляется подзадача «понять задачу».",
-    "Отложил задачу на завтра. Завтра попросило больше так не делать.",
-    "Сегодня план такой: сначала сделать план. Первый пункт уже почти выполнен.",
-    "Встреча закончилась вовремя. Команда назначила отдельную встречу, чтобы понять, как это получилось.",
-    "У задачи был статус «Почти готово». Через неделю у статуса появился собственный статус.",
-    "Попросил календарь оставить время на работу. Он создал встречу «Оставить время на работу».",
-    "Список задач сказал: «Выберите приоритет». Я выбрал обед.",
-    "Нашёл способ всегда укладываться в дедлайны: теперь записываю, когда успел.",
-    "Мой самый надёжный бэкап — коллега, который помнит, что я обещал.",
-    "На встрече договорились не плодить чаты. Для контроля создали общий чат.",
-    "Утренняя сводка: кофе уже в работе, остальные задачи на рассмотрении.",
+    "На собеседовании в стартапе кандидату дают пазл, собранный наполовину. Один достраивает картинку — его берут в разработку. Второй находит две лишние детали — в тестирование. Третий разбирает всё и просит оригинал картинки — в аналитику. Четвёртый фотографирует незаконченное и отправляет инвесторам с подписью «Запустили первую версию». Его сделали руководителем проекта.\n\nПо мотивам: https://www.anekdot.ru/id/960230/",
+    "В бухгалтерии завис сервер.\n— Мы потеряли все документы?\n— Только сегодняшние. Ночью как обычно сделалась копия, восстановим состояние на вчерашний вечер.\nБухгалтер подумала:\n— Отлично. Тогда сегодня отпустите всех пораньше, а завтра восстановите уже сегодняшнее.\nАдмин впервые пожалел, что назвал резервное копирование машиной времени.\n\nПо мотивам истории Вадима Александровича: https://www.anekdot.ru/special/intel0711.html",
+    "В пожарную часть пришёл новичок. Через неделю его спрашивают, как устроился.\n— Отлично! Коллеги дружные, форма красивая, кормят нормально. Уже подумал, что нашёл работу мечты.\n— А минусы?\n— Только один. Как на работу вызывают, так сразу хочется уволиться.\n\nПо мотивам: https://www.anekdot.ru/an/an0003/jfx000319%3B100.html",
+    "На защите проекта:\n— Почему у вашей команды один слайд вместо двадцати?\n— После первой репетиции мы убрали всё лишнее.\n— А что осталось?\n— Вопросы.\n— Показывайте.\nНа слайде: «Кто должен был сделать презентацию?»",
+    "Один студент пишет в командный чат: «Ребята, кто-нибудь может заменить меня на паре по тайм-менеджменту?»\nДругой отвечает: «Почему сам не идёшь?»\n«Поставил её на то же время, что и консультацию по организации работы. Обе обязательные. Теперь ищу третью — по делегированию».",
+    "Руководитель открывает встречу:\n— Сегодня обсуждаем, как сократить количество встреч. Я подготовил повестку на час.\nНовичок поднимает руку:\n— Можно я отвечу одним сообщением?\nВсе замолчали. Наконец руководитель кивнул:\n— Хорошая идея. Запланируем на следующую неделю отдельный пилот.",
+    "В офисе поменяли пароль от Wi-Fi на «СпроситеУАдминистратора». Через неделю администратор повесил записку: «Пароль написан на стене». Теперь к нему приходят уточнять, на какой.\nВ пятницу он поменял пароль на «НаСтене». К понедельнику распечатали карту офиса.",
 )
 INTRO = "😄 Шутка дня • пробный выпуск\n\n⏳ Поставил задаче срок «вчера». Впервые дедлайн наступил раньше постановки задачи.\n\nХотите получать новые выпуски? Включите подписку. Без неё это единственное сообщение."
 
 
 def jokes_menu():
     return menu(("Открыть шутку дня", "joke:open"),
-                ("Подписаться", "joke:on"), ("Отписаться", "joke:off"))
+                ("Подписаться", "joke:on"), ("Отписаться", "joke:off"), ("Фото дня", "photo:home"))
 
 
 async def enqueue_jokes(pool):
@@ -47,18 +39,18 @@ async def enqueue_jokes(pool):
                 SELECT 'joke:intro',telegram_id,$1 FROM employees WHERE active
                 ON CONFLICT DO NOTHING
             """, INTRO)
-        if now.hour < 12:
+        if now.hour < 9:
             return
         launched = await conn.fetchval("SELECT launched_on FROM daily_joke_launch WHERE singleton")
         joke_index = (day - launched).days
-        if not 0 < joke_index < len(JOKES):
+        if not 0 < joke_index <= len(JOKES):
             return
         await conn.execute("""
             INSERT INTO team_notifications(event_key,recipient,body)
-            SELECT $1,e.telegram_id,$2 FROM employees e JOIN daily_joke_subscriptions s
-            ON s.employee_id=e.telegram_id WHERE e.active AND s.enabled
+            SELECT $1,e.telegram_id,$2 FROM employees e LEFT JOIN daily_joke_subscriptions s
+            ON s.employee_id=e.telegram_id WHERE e.active AND COALESCE(s.enabled,true)
             ON CONFLICT DO NOTHING
-        """, f"joke:daily:{day.isoformat()}", "😄 Шутка дня\n\n" + JOKES[joke_index])
+        """, f"joke:daily:{day.isoformat()}", "😄 Шутка дня\n\n" + JOKES[joke_index - 1])
 
 
 @router.callback_query(F.message.chat.type == ChatType.PRIVATE, F.data.in_({"joke:open","joke:on","joke:off"}))
@@ -75,14 +67,14 @@ async def joke_action(query, pool):
         await pool.execute("""
             INSERT INTO daily_joke_views(viewed_on,employee_id) VALUES($1,$2) ON CONFLICT DO NOTHING
         """, day, actor)
-        text = "😄 Шутка дня\n\n" + JOKES[index % len(JOKES)]
+        text = "😄 Шутка дня\n\n" + JOKES[max(0, index - 1) % len(JOKES)]
     else:
         enabled = query.data == "joke:on"
         await pool.execute("""
             INSERT INTO daily_joke_subscriptions(employee_id,enabled) VALUES($1,$2)
             ON CONFLICT (employee_id) DO UPDATE SET enabled=EXCLUDED.enabled
         """, actor, enabled)
-        text = ("Подписка включена. Следующий выпуск придёт в 12:00 МСК."
+        text = ("Подписка включена. Выпуски приходят в 09:00 МСК."
                 if enabled else "Подписка отключена. Шутку дня можно открыть в меню.")
     await query.message.answer(text, reply_markup=jokes_menu())
 
@@ -95,8 +87,8 @@ async def joke_stats(query, pool):
     counts = await pool.fetchrow("""
         SELECT (SELECT count(*) FROM daily_joke_views WHERE viewed_on >= $1::date - 6) AS opens,
                (SELECT count(DISTINCT employee_id) FROM daily_joke_views WHERE viewed_on >= $1::date - 6) AS people,
-               (SELECT count(*) FROM daily_joke_subscriptions s JOIN employees e ON e.telegram_id=s.employee_id
-                WHERE s.enabled AND e.active) AS subscribers
+               (SELECT count(*) FROM employees e LEFT JOIN daily_joke_subscriptions s ON e.telegram_id=s.employee_id
+                WHERE COALESCE(s.enabled,true) AND e.active) AS subscribers
     """, dt.datetime.now(MOSCOW).date())
     await query.message.answer(f"Шутка дня · последние 7 дней\nОткрытий по дням: {counts['opens']}\n"
                                f"Уникальных читателей: {counts['people']}\nПодписчиков сейчас: {counts['subscribers']}")

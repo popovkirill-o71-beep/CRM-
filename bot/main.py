@@ -27,6 +27,7 @@ from bot.storage import extract_text, import_legacy, open_database
 from bot.reporting import format_export
 from bot.weekly_tasks import router as weekly_tasks_router
 from bot.daily_joke import router as daily_joke_router
+from bot.team_social import router as team_social_router
 from bot.team_meetings import notification_worker, router as team_meetings_router
 from bot.study_export import export_enabled, export_study_row
 from bot.ai_summary import MAX_INPUT, ai_enabled, summarize
@@ -141,6 +142,7 @@ async def send_home(send):
         ("📝 Новая встреча", "new_meeting"), ("📂 Архив", "archive:0"),
         ("🤝 Партнёры", "partners"), ("✅ Мои задачи", "my_steps:0"),
         ("📅 Общие встречи", "tm:home"), ("😄 Шутка дня", "joke:open"),
+        ("☕ Кофе недели", "coffee:open"), ("📸 Фото дня", "photo:home"),
         ("📎 Материалы", "materials:0"), ("❓ Помощь", "helpdesk"),
     ]
     if RESERVATIONS_ENABLED:
@@ -2655,6 +2657,7 @@ async def main():
     pool = await open_database(admin)
     storage = RedisStorage.from_url(os.environ["REDIS_URL"])
     dispatcher = Dispatcher(storage=storage, events_isolation=storage.create_isolation())
+    dispatcher.include_router(team_social_router)
     dispatcher.include_router(daily_joke_router)
     dispatcher.include_router(team_meetings_router)
     dispatcher.include_router(weekly_tasks_router)

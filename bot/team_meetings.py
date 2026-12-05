@@ -12,6 +12,7 @@ from aiogram.fsm.state import State, StatesGroup
 
 from bot.weekly_tasks import menu
 from bot.daily_joke import enqueue_jokes, jokes_menu
+from bot.team_social import coffee_menu, enqueue_social
 
 router = Router(name="team_meetings")
 MOSCOW = ZoneInfo("Europe/Moscow")
@@ -241,6 +242,7 @@ async def notification_worker(bot, pool):
     while True:
         try:
             await enqueue_jokes(pool)
+            await enqueue_social(pool)
             now = datetime.now(MOSCOW)
             rows = await pool.fetch("""
                 SELECT id,title,audience,starts_at,weekday,local_time FROM team_meetings
@@ -255,18 +257,22 @@ async def notification_worker(bot, pool):
                     await notify(pool, f"meeting:{row['id']}:reminder:{int(start.timestamp())}", row["audience"],
                                  f"Напоминание: «{row['title']}» • {when(start)}.")
             pending = await pool.fetch("""
-                SELECT n.event_key,n.recipient,n.body FROM team_notifications n
+                SELECT n.event_key,n.recipient,n.body,n.photo_file_id FROM team_notifications n
                 JOIN employees e ON e.telegram_id=n.recipient AND e.active
                 WHERE n.sent_at IS NULL AND n.due_at<=now()
-                  AND (n.event_key NOT LIKE 'joke:daily:%' OR (
-                      n.event_key=$1 AND EXISTS (SELECT 1 FROM daily_joke_subscriptions s
-                                                WHERE s.employee_id=n.recipient AND s.enabled)
-                  )) ORDER BY n.due_at LIMIT 60
-            """, f"joke:daily:{now.date().isoformat()}")
+                  AND (n.event_key NOT LIKE 'joke:daily:%' AND n.event_key NOT LIKE 'photo:daily:%' OR (
+                      (n.event_key=$1 OR n.event_key LIKE $2) AND NOT EXISTS (
+                          SELECT 1 FROM daily_joke_subscriptions s WHERE s.employee_id=n.recipient AND NOT s.enabled)
+                  )) ORDER BY n.due_at,n.event_key LIMIT 60
+            """, f"joke:daily:{now.date().isoformat()}", f"photo:daily:{now.date().isoformat()}:%")
             for row in pending:
                 try:
-                    markup = jokes_menu() if row["event_key"].startswith("joke:") else None
-                    await bot.send_message(row["recipient"], row["body"], reply_markup=markup)
+                    key = row["event_key"]
+                    if row["photo_file_id"]:
+                        await bot.send_photo(row["recipient"], row["photo_file_id"], caption=row["body"])
+                    else:
+                        markup = jokes_menu() if key.startswith("joke:") else coffee_menu() if key.startswith("coffee:") else None
+                        await bot.send_message(row["recipient"], row["body"], reply_markup=markup)
                 except TelegramRetryAfter:
                     break
                 except TelegramForbiddenError:

@@ -9,7 +9,7 @@ MOSCOW = dt.timezone(dt.timedelta(hours=3))
 
 
 async def send_due(bot, pool, now):
-    if now.hour < 10:
+    if now.hour < 9:
         return
     meetings = await pool.fetch("""
         SELECT id FROM meetings
@@ -76,7 +76,7 @@ def format_weekly_report(start, end, streams, overdue, new_partners, inactive):
 
 
 async def send_weekly_report(bot, pool, admin, now):
-    if now.weekday() < 4 or (now.weekday() == 4 and now.hour < 18):
+    if now.weekday() < 4 or (now.weekday() == 4 and now.hour < 9):
         return
     start = now.date() - dt.timedelta(days=now.weekday())
     friday = start + dt.timedelta(days=4)
@@ -90,7 +90,7 @@ async def send_weekly_report(bot, pool, admin, now):
 
 
 async def send_partner_inactivity(bot, pool, now):
-    if now.hour < 10:
+    if now.hour < 9:
         return
     rows = await pool.fetch("""
         WITH candidates AS (
@@ -148,7 +148,7 @@ async def reminders(bot, pool, admin):
             logging.exception("Ошибка отправки недельной сводки")
         try:
             now = dt.datetime.now(MOSCOW)
-            if now.hour >= 10 and inactivity_checked != now.date():
+            if now.hour >= 9 and inactivity_checked != now.date():
                 await send_partner_inactivity(bot, pool, now)
                 inactivity_checked = now.date()
         except Exception:
