@@ -25,6 +25,7 @@ from pypdf.errors import PdfReadError
 
 from bot.storage import extract_text, import_legacy, open_database
 from bot.reporting import format_export
+from bot.study_export import export_enabled, export_study_row
 from bot.ai_summary import MAX_INPUT, ai_enabled, summarize
 from bot.helpdesk import BY_ID, MAX_QUESTION, TOPICS, find_topics, qwen_answer
 from bot.meeting_review import review_draft
@@ -2390,6 +2391,8 @@ async def open_meeting(query, pool):
         ORDER BY a.id LIMIT 1
     """, meeting_id, query.from_user.id, role == "admin")
     if row:
+        if role == "admin" and export_enabled() and not row["confidential"] and row["title"].startswith("[ДЗ3] "):
+            choices.append(("В учебный реестр", f"study_export:{meeting_id}"))
         if row["partner_id"] and source != "pm":
             choices.append(("🤝 Партнёр", f"partner_card:{row['partner_id']}"))
         if role == "admin" or row["author_id"] == query.from_user.id:
@@ -2416,6 +2419,31 @@ async def open_meeting(query, pool):
                                             caption="\n".join(details)[:900], reply_markup=keyboard(*choices))
     else:
         await query.message.answer("Встреча недоступна.", reply_markup=keyboard(*choices))
+
+
+
+@router.callback_query(F.data.regexp(r"^study_export:[0-9]{1,18}$"))
+async def export_study_meeting(query, pool):
+    await query.answer()
+    if await authorized(query, pool) != "admin" or not export_enabled():
+        return
+    meeting_id = int(query.data.split(":")[1])
+    row = await pool.fetchrow("""
+        SELECT m.id, p.name AS partner, m.next_step, m.due_on
+        FROM meetings m JOIN partners p ON p.id = m.partner_id
+        WHERE m.id = $1 AND m.deleted_at IS NULL AND NOT m.confidential
+          AND m.title LIKE '[ДЗ3] %'
+    """, meeting_id)
+    if not row or not row["due_on"] or not row["next_step"]:
+        await query.message.answer("Нужна учебная встреча [ДЗ3] с партнёром, следующим шагом и сроком.")
+        return
+    result = await asyncio.to_thread(export_study_row, dict(row))
+    if result is None:
+        await query.message.answer("Не удалось подтвердить выгрузку. Повторите попытку. Встреча сохранена в CRM.")
+        return
+    status, url = result
+    message = "Строка добавлена." if status == "created" else "Строка уже есть в реестре."
+    await query.message.answer(f"{message} Запись №{meeting_id}.\n{url}")
 
 
 EDIT_FIELDS = {
