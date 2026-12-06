@@ -232,7 +232,12 @@ async def start(message, state: FSMContext, pool):
     if message.chat.type != "private":
         return
     await state.clear()
-    if (message.text or "").split(maxsplit=1)[1:] == ["community"]:
+    entry = (message.text or "").split(maxsplit=1)[1:]
+    if entry == ["coffee"]:
+        await message.answer("☕ Еженедельный розыгрыш бесплатного кофе в Вышке. Откройте правила и нажмите «Участвовать».",
+                             reply_markup=keyboard(("Открыть розыгрыш", "community:coffee"), show_home=False))
+        return
+    if entry == ["community"]:
         await show_community(message, pool, message.from_user.id)
         return
     if await authorized(message, pool):

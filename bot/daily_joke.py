@@ -1,4 +1,7 @@
 import datetime as dt
+import os
+
+from aiogram.types import LinkPreviewOptions
 from zoneinfo import ZoneInfo
 
 from aiogram import F, Router
@@ -92,3 +95,22 @@ async def joke_stats(query, pool):
     """, dt.datetime.now(MOSCOW).date())
     await query.message.answer(f"Шутка дня · последние 7 дней\nОткрытий по дням: {counts['opens']}\n"
                                f"Уникальных читателей: {counts['people']}\nПодписчиков сейчас: {counts['subscribers']}")
+
+
+async def send_discussion_joke(bot,pool,now):
+    group=os.getenv("CRM_JOKE_DISCUSSION_ID")
+    if not group or not 9 <= now.hour < 12:
+        return
+    day=now.date()
+    async with pool.acquire() as conn, conn.transaction():
+        start=await conn.fetchval("SELECT launched_on FROM daily_joke_launch WHERE singleton")
+        index=(day-start).days-1 if start else -1
+        if not 0 <= index < len(JOKES):
+            return
+        inserted=await conn.fetchval("""
+            INSERT INTO team_social_runs(event_key) VALUES($1) ON CONFLICT DO NOTHING
+            RETURNING event_key
+        """,f"discussion:joke:{day}")
+        if inserted:
+            await bot.send_message(int(group),"😄 Шутка дня\n\n"+JOKES[index],
+                                   link_preview_options=LinkPreviewOptions(is_disabled=True))

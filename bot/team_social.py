@@ -172,7 +172,8 @@ async def photo_received(message, state, pool):
         ON CONFLICT(photo_day,employee_id) DO UPDATE SET file_id=EXCLUDED.file_id
     """, dt.datetime.now(MOSCOW).date(),who,message.photo[-1].file_id)
     await state.clear()
-    await message.answer("Фото добавлено в очередь на следующий выпуск.",
+    next_day=dt.datetime.now(MOSCOW).date()+dt.timedelta(days=1)
+    await message.answer(f"Фото сохранено для выпуска {next_day:%d.%m} в 09:00 МСК.",
                          reply_markup=menu(("Убрать моё фото за сегодня","photo:remove")))
 
 

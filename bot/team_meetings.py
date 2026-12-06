@@ -11,7 +11,7 @@ from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter, Teleg
 from aiogram.fsm.state import State, StatesGroup
 
 from bot.weekly_tasks import menu
-from bot.daily_joke import enqueue_jokes, jokes_menu
+from bot.daily_joke import enqueue_jokes, jokes_menu, send_discussion_joke
 from bot.team_social import coffee_menu, enqueue_social
 from bot.community import draw_community_coffee
 from bot.engagement import enqueue_engagement, engagement_notice_menu
@@ -298,4 +298,8 @@ async def notification_worker(bot, pool):
             await enqueue_engagement(pool, datetime.now(MOSCOW))
         except Exception:
             log.exception("Daily engagement queue failed")
+        try:
+            await send_discussion_joke(bot, pool, datetime.now(MOSCOW))
+        except Exception:
+            log.exception("Discussion joke was not sent")
         await asyncio.sleep(30)
