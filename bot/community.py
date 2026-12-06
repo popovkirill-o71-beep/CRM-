@@ -51,8 +51,9 @@ async def show_community(message, pool, user):
         buttons.append([InlineKeyboardButton(text="Редакция и заявки", callback_data="community:review")])
     if link := channel_url():
         buttons.insert(0, [InlineKeyboardButton(text="Открыть канал команды", url=link)])
-    await message.answer("Мы команда «Выше идей». Здесь можно познакомиться с командой, "
-                         "подать заявку на совместную работу или записаться на розыгрыш кофе в Вышке.",
+    await message.answer("Подписчикам\nВ канале — знакомства, истории команды и комментарии. "
+                         "Кнопка «Кофе в Вышке» открывает бесплатный еженедельный розыгрыш. "
+                         "Если хотите помогать с постами, подайте заявку в расширенную команду.",
                          reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
 
@@ -62,35 +63,61 @@ async def community_home(query, pool):
     await show_community(query.message,pool,query.from_user.id)
 
 
-@router.callback_query(F.message.chat.type == ChatType.PRIVATE,
-                       F.data.in_({"community:coffee","community:enter","community:leave"}))
-async def subscriber_coffee(query, pool):
-    await query.answer()
-    who = query.from_user.id
-    if not channel_url():
-        await query.message.answer("Кофе для подписчиков откроется после запуска канала команды.")
+RAFFLE_LINK = "https://t.me/VasheIdeihsespb_bot?start=coffee"
+
+
+async def show_subscriber_coffee(message,pool,user,action="community:coffee"):
+    link=channel_url()
+    if not link:
+        await message.answer("Розыгрыш откроется после запуска канала команды.",
+                             reply_markup=menu(("О команде","community:home")))
         return
-    week = week_of(dt.datetime.now(MOSCOW).date())
+    who=user.id
+    eligible=who not in excluded_from_draw()
+    week=week_of(dt.datetime.now(MOSCOW).date())
+    result_day=week+dt.timedelta(days=7)
+    changed=None
     async with pool.acquire() as conn, conn.transaction():
-        if query.data == "community:enter" and who not in excluded_from_draw():
+        if action=="community:enter" and eligible:
             await conn.execute("""
                 INSERT INTO community_subscribers(telegram_id,display_name) VALUES($1,$2)
                 ON CONFLICT(telegram_id) DO UPDATE SET display_name=EXCLUDED.display_name
-            """,who,query.from_user.full_name)
-            await conn.execute("INSERT INTO community_coffee_entries VALUES($1,$2) ON CONFLICT DO NOTHING",week,who)
-        elif query.data == "community:leave":
+            """,who,user.full_name)
+            changed=await conn.fetchval("""
+                INSERT INTO community_coffee_entries(week_start,telegram_id) VALUES($1,$2)
+                ON CONFLICT DO NOTHING RETURNING telegram_id
+            """,week,who)
+        elif action=="community:leave":
             await conn.execute("DELETE FROM community_coffee_entries WHERE week_start=$1 AND telegram_id=$2",week,who)
-        joined = await conn.fetchval("""
+        joined=eligible and await conn.fetchval("""
             SELECT EXISTS(SELECT 1 FROM community_coffee_entries WHERE week_start=$1 AND telegram_id=$2)
         """,week,who)
-    status = "Вы участвуете за эту неделю." if joined else "Вы пока не участвуете."
-    if who in excluded_from_draw():
-        status = "Аккаунт организатора не участвует."
-    await query.message.answer("☕ Кофе в Вышке. Раз в неделю в понедельник в 09:00 МСК бот случайно "
-        "выбирает одного участника за прошлую неделю. Приз — бесплатный кофе в Вышке. "
-        f"Победитель получит личное сообщение.\n\n{status}",
-        reply_markup=menu(("Участвовать","community:enter"),("Выйти из розыгрыша","community:leave"),
-                          ("О команде","community:home")))
+    if not eligible:
+        text="☕ Кофе в Вышке\nАккаунты организатора не участвуют в розыгрыше."
+    elif joined:
+        title="🎉 Ура, вы участвуете!" if changed else "✅ Вы уже участвуете в розыгрыше."
+        text=(f"{title}\n\nИтоги — {result_day:%d.%m.%Y} в 09:00 МСК в канале. "
+              "Если выиграете, бот напишет вам лично. Дополнительных действий не требуется.")
+    elif action=="community:leave":
+        text="Вы вышли из розыгрыша на эту неделю. Можно записаться снова до конца недели."
+    else:
+        text=(f"☕ Розыгрыш кофе в Вышке\n\nОдин бесплатный кофе в неделю. "
+              f"Нажмите «Участвовать», чтобы записаться. Итоги — {result_day:%d.%m.%Y} в 09:00 МСК в канале. "
+              "Победителю бот напишет лично.")
+    buttons=[]
+    if eligible:
+        buttons.append([InlineKeyboardButton(text="Выйти из розыгрыша" if joined else "☕ Участвовать",
+                                             callback_data="community:leave" if joined else "community:enter")])
+    buttons.extend(([InlineKeyboardButton(text="📣 Подписаться на канал и следить за итогами",url=link)],
+                    [InlineKeyboardButton(text="← О команде",callback_data="community:home")]))
+    await message.answer(text,reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+
+
+@router.callback_query(F.message.chat.type == ChatType.PRIVATE,
+                       F.data.in_({"community:coffee","community:enter","community:leave"}))
+async def subscriber_coffee(query,pool):
+    await query.answer()
+    await show_subscriber_coffee(query.message,pool,query.from_user,query.data)
 
 
 @router.callback_query(F.message.chat.type == ChatType.PRIVATE,
@@ -273,6 +300,28 @@ async def draw_community_coffee(bot,pool):
                                row["week_start"])
             continue
         await pool.execute("UPDATE community_coffee_draws SET notified_at=now() WHERE week_start=$1",row["week_start"])
+
+    channel=os.getenv("CRM_COMMUNITY_CHANNEL_ID")
+    if not channel:
+        return
+    async with pool.acquire() as conn, conn.transaction():
+        if not await conn.fetchval("""
+            SELECT EXISTS(SELECT FROM community_coffee_draws WHERE week_start=$1 AND notified_at IS NOT NULL)
+        """,previous):
+            return
+        if not await conn.fetchval("""
+            INSERT INTO team_social_runs(event_key) VALUES($1) ON CONFLICT DO NOTHING RETURNING event_key
+        """,f"community:coffee:result:{previous}"):
+            return
+        end=previous+dt.timedelta(days=6)
+        await bot.send_message(
+            int(channel) if channel.lstrip("-").isdigit() else channel,
+            f"☕ Итоги розыгрыша за {previous:%d.%m}–{end:%d.%m}. Победитель выбран. "
+            "Проверьте личный чат с ботом. Уже можно записаться на следующую неделю.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="Участвовать на этой неделе",url=RAFFLE_LINK)
+            ]]))
+
 
 
 async def show_draft(message,pool,identifier):

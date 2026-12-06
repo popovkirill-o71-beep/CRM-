@@ -28,7 +28,7 @@ from bot.reporting import format_export
 from bot.weekly_tasks import router as weekly_tasks_router
 from bot.daily_joke import router as daily_joke_router
 from bot.team_social import router as team_social_router
-from bot.community import router as community_router, show_community
+from bot.community import router as community_router, show_community, show_subscriber_coffee
 from bot.engagement import router as engagement_router
 from bot.admin_notices import admin_recipients, notify_admins
 from bot.team_meetings import notification_worker, router as team_meetings_router
@@ -184,7 +184,16 @@ async def navigation_section(query, state: FSMContext, pool):
         choices.append(("Резервные конспекты", "reserve_uploads:0"))
     if section == "reports" and ai_enabled():
         choices.insert(-1, ("ИИ-черновик", "ai_draft"))
-    await show_archive_screen(query.message, title, keyboard(*choices))
+    descriptions = {
+        "work": "Здесь ваши задачи, ближайшие встречи и архив конспектов.",
+        "team": "Поделитесь результатом, предложите вопрос к встрече или откройте командные рубрики.",
+        "social": "Откройте выпуск дня, предложите шутку или добавьте фото для команды.",
+        "more": "Проверьте свой доступ, откройте материалы или отправьте отзыв.",
+        "access": "Рассмотрите заявки и проверьте права сотрудников.",
+        "reports": "Здесь статистика, импорт партнёров и выгрузка конспектов.",
+        "editor": "Здесь черновики для канала, отзывы и предложения шуток.",
+    }
+    await show_archive_screen(query.message, title + "\n" + descriptions[section], keyboard(*choices))
 
 
 @router.callback_query(F.data == "helpdesk")
@@ -255,8 +264,7 @@ async def start(message, state: FSMContext, pool):
     await state.clear()
     entry = (message.text or "").split(maxsplit=1)[1:]
     if entry == ["coffee"]:
-        await message.answer("☕ Еженедельный розыгрыш бесплатного кофе в Вышке. Откройте правила и нажмите «Участвовать».",
-                             reply_markup=keyboard(("Открыть розыгрыш", "community:coffee"), show_home=False))
+        await show_subscriber_coffee(message, pool, message.from_user)
         return
     if entry == ["community"]:
         await show_community(message, pool, message.from_user.id)
@@ -264,7 +272,9 @@ async def start(message, state: FSMContext, pool):
     if await authorized(message, pool):
         await home(message)
         return
-    await message.answer("Добро пожаловать! Выберите, как хотите пользоваться ботом.",
+    await message.answer("Добро пожаловать!\n\nПодписчикам — канал, истории команды и розыгрыш кофе. "
+                         "Участникам команды — конспекты встреч и работа с партнёрами. "
+                         "Если хотите сотрудничать с нами и предлагать посты, выберите расширенную команду.",
                          reply_markup=keyboard(("Я в команде", "nav:request"), ("Я подписчик", "community:home"),
                                                ("Я из расширенной команды", "community:join"), show_home=False))
 
