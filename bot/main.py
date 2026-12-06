@@ -32,7 +32,7 @@ from bot.community import router as community_router, show_community
 from bot.engagement import router as engagement_router
 from bot.admin_notices import admin_recipients, notify_admins
 from bot.team_meetings import notification_worker, router as team_meetings_router
-from bot.study_export import export_enabled, export_study_row
+from bot.study_export import export_enabled, refresh_study_meeting, study_sheet_worker
 from bot.ai_summary import MAX_INPUT, ai_enabled, summarize
 from bot.helpdesk import BY_ID, MAX_QUESTION, TOPICS, find_topics, qwen_answer
 from bot.meeting_review import review_draft
@@ -2455,21 +2455,15 @@ async def export_study_meeting(query, pool):
     if await authorized(query, pool) != "admin" or not export_enabled():
         return
     meeting_id = int(query.data.split(":")[1])
-    row = await pool.fetchrow("""
-        SELECT m.id, p.name AS partner, m.next_step, m.due_on
-        FROM meetings m JOIN partners p ON p.id = m.partner_id
-        WHERE m.id = $1 AND m.deleted_at IS NULL AND NOT m.confidential
-          AND m.title LIKE '[ДЗ3] %'
-    """, meeting_id)
-    if not row or not row["due_on"] or not row["next_step"]:
+    result = await refresh_study_meeting(pool, meeting_id, create=True)
+    if result and result[0] == "invalid":
         await query.message.answer("Нужна учебная встреча [ДЗ3] с партнёром, следующим шагом и сроком.")
         return
-    result = await asyncio.to_thread(export_study_row, dict(row))
     if result is None:
         await query.message.answer("Не удалось подтвердить выгрузку. Повторите попытку. Встреча сохранена в CRM.")
         return
     status, url = result
-    message = "Строка добавлена." if status == "created" else "Строка уже есть в реестре."
+    message = {"created":"Строка добавлена.", "updated":"Строка обновлена."}.get(status, "Строка уже есть в реестре.")
     await query.message.answer(f"{message} Запись №{meeting_id}.\n{url}")
 
 
@@ -2690,13 +2684,15 @@ async def main():
             ready.touch()
             task = asyncio.create_task(reminders(bot, pool, admin))
             notifications = asyncio.create_task(notification_worker(bot, pool))
+            study_refresh = asyncio.create_task(study_sheet_worker(pool))
             try:
                 await dispatcher.start_polling(bot, pool=pool, admin=admin, close_bot_session=False,
                                                reservation_days=int(os.environ.get("RESERVATION_DAYS", "14")))
             finally:
                 task.cancel()
                 notifications.cancel()
-                await asyncio.gather(task, notifications, return_exceptions=True)
+                study_refresh.cancel()
+                await asyncio.gather(task, notifications, study_refresh, return_exceptions=True)
     finally:
         ready.unlink(missing_ok=True)
         await pool.close()

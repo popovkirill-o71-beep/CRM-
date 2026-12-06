@@ -1,19 +1,29 @@
 function doPost(e) {
   const config = PropertiesService.getScriptProperties();
   let data;
-  try {
-    data = JSON.parse(e.postData.contents);
-  } catch (error) {
-    return reply({status: 'invalid'});
-  }
+  try { data = JSON.parse(e.postData.contents); }
+  catch (_) { return reply({status: 'invalid'}); }
   const token = config.getProperty('CRM_STUDY_TOKEN');
   if (!token || !data || data.token !== token) return reply({status: 'denied'});
+
+  const mode = data.mode || 'export';
   if (typeof data.id !== 'string' || !/^\d{1,18}$/.test(data.id) ||
-      typeof data.partner !== 'string' || !data.partner.trim() ||
-      typeof data.step !== 'string' || !data.step.trim() ||
-      typeof data.due !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(data.due)) {
-    return reply({status: 'invalid'});
+      !['export', 'sync', 'withdraw'].includes(mode)) return reply({status: 'invalid'});
+  let values = [data.id, '', '', '', 'Снято с выгрузки'];
+  if (mode !== 'withdraw') {
+    const state = data.task_status || 'Открыт';
+    if (typeof data.partner !== 'string' || data.partner.length > 300 ||
+        typeof data.step !== 'string' || data.step.length > 400 ||
+        typeof data.due !== 'string' || (data.due && !/^\d{4}-\d{2}-\d{2}$/.test(data.due)) ||
+        !['Открыт', 'Ждём ответа', 'Выполнен', 'Без следующего шага'].includes(state)) {
+      return reply({status: 'invalid'});
+    }
+    if (mode === 'export' && (!data.partner.trim() || !data.step.trim() || !data.due)) {
+      return reply({status: 'invalid'});
+    }
+    values = [data.id, data.partner, data.step, data.due, state];
   }
+
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(5000)) return reply({status: 'busy'});
   try {
@@ -24,17 +34,19 @@ function doPost(e) {
     }
     const last = sheet.getLastRow();
     const ids = last > 1 ? sheet.getRange(2, 1, last - 1, 1).getDisplayValues() : [];
-    if (ids.some(([id]) => id === data.id)) {
-      console.info('Study export ' + data.id + ' exists');
-      return reply({status: 'exists', url: book.getUrl()});
+    const index = ids.findIndex(([id]) => id === data.id);
+    const url = book.getUrl();
+    if (index < 0 && mode !== 'export') return reply({status: 'missing', url});
+    const range = sheet.getRange(index < 0 ? last + 1 : index + 2, 1, 1, values.length);
+    if (index >= 0 && range.getDisplayValues()[0].every((value, i) => value === values[i])) {
+      return reply({status: 'exists', url});
     }
-    // Store fields as text, including data beginning with a formula marker.
-    const values = [data.id, data.partner, data.step, data.due, 'Открыт'].map(value => "'" + value);
-    sheet.getRange(last + 1, 1, 1, values.length).setValues([values]);
+    range.setValues([values.map(value => value ? "'" + value : '')]);
     SpreadsheetApp.flush();
-    console.info('Study export ' + data.id + ' created');
-    return reply({status: 'created', url: book.getUrl()});
-  } catch (error) {
+    const status = index < 0 ? 'created' : mode === 'withdraw' ? 'withdrawn' : 'updated';
+    console.info('Study export ' + data.id + ' ' + status);
+    return reply({status, url});
+  } catch (_) {
     console.warn('Study export ' + data.id + ' failed');
     return reply({status: 'failed'});
   } finally {
