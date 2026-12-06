@@ -141,29 +141,50 @@ async def home(message):
 
 
 async def send_home(send):
-    choices = [
-        ("📝 Новая встреча", "new_meeting"), ("📂 Архив", "archive:0"),
-        ("🤝 Партнёры", "partners"), ("✅ Мои задачи", "my_steps:0"),
-        ("📅 Общие встречи", "tm:home"), ("😄 Шутка дня", "joke:open"),
-        ("☕ Кофе недели", "coffee:open"), ("📸 Фото дня", "photo:home"),
-        ("О команде и канале", "community:home"),
-        ("Сегодня", "eng:today"), ("Команда", "eng:home"),
-        ("📎 Материалы", "materials:0"), ("❓ Помощь", "helpdesk"),
+    markup = keyboard(("Работа дня", "nav:work"), ("Команда", "nav:team"),
+                      ("Канал и подписка", "community:home"), ("Профиль и помощь", "nav:more"), show_home=False)
+    markup.inline_keyboard[:0] = [
+        [InlineKeyboardButton(text="📝 Записать встречу", callback_data="new_meeting")],
+        [InlineKeyboardButton(text="🤝 Воронка партнёров", callback_data="funnel")],
     ]
-    if RESERVATIONS_ENABLED:
-        choices.append(("✋ Хочу написать", "reserve"))
-    if RESERVE_UPLOADS_ENABLED:
-        choices.append(("📥 Резервные конспекты", "reserve_uploads:0"))
-    await send(
-        "Привет! Здесь команда хранит конспекты, договорённости и историю работы с партнёрами.\n\n"
-        "📝 Новая встреча — сохрани конспект встречи с партнёром или обсуждения команды.\n"
-        "📂 Архив — найди встречу или скачай конспект.\n"
-        "🤝 Партнёры — открой карточку и подготовься к разговору.\n"
-        "✅ Мои задачи — проверь следующие шаги и сроки.\n"
-        "📎 Материалы — скачай презентацию и памятку команды.\n"
-        "❓ Помощь — открой справку, профиль или отправь обратную связь.",
-        reply_markup=keyboard(*choices, show_home=False),
-    )
+    await send("Партнёрская CRM\nСохраните конспект, следующий шаг и срок.", reply_markup=markup)
+
+
+@router.callback_query(F.data.regexp(r"^nav:(work|team|social|more|access|reports|editor)$"))
+async def navigation_section(query, state: FSMContext, pool):
+    await query.answer()
+    role = await authorized(query, pool)
+    if not role:
+        return
+    section = query.data.split(":")[1]
+    if section in {"access","reports","editor"} and role != "admin":
+        return
+    await state.clear()
+    sections = {
+        "work": ("Работа дня", [("Сегодня", "eng:today"), ("Мои задачи", "my_steps:0"),
+                               ("Общие встречи", "tm:home"), ("Архив конспектов", "archive:0")]),
+        "team": ("Команда", [("Результаты и повестка", "eng:home"), ("Общие встречи", "tm:home"),
+                             ("Шутка и фото дня", "nav:social"), ("Кофе недели", "coffee:open")]),
+        "social": ("Шутка и фото дня", [("Шутка дня", "joke:open"), ("Фото дня", "photo:home"),
+                                        ("Предложить шутку", "eng:new:joke"), ("← Команда", "nav:team")]),
+        "more": ("Профиль и помощь", [("Мой профиль", "profile"), ("Материалы", "materials:0"),
+                                      ("Помощь по CRM", "helpdesk"), ("Обратная связь", "feedback")]),
+        "access": ("Люди и доступ", [("Заявки на доступ", "access_requests"), ("Сотрудники", "employees:0"),
+                                     ("← Мой профиль", "profile")]),
+        "reports": ("CRM и отчёты", [("Сводка за неделю", "weekly_report"), ("Метрики пилота", "pilot_metrics"),
+                                      ("Импорт партнёров", "partner_import"), ("Выгрузить конспекты", "exports"),
+                                      ("← Мой профиль", "profile")]),
+        "editor": ("Контент и обратная связь", [("Редакция канала", "community:review"),
+                                               ("Очередь обратной связи", "fb_queue:pending:0"),
+                                               ("Предложения шуток", "eng:jokes"),
+                                               ("Статистика шутки дня", "joke:stats"), ("← Мой профиль", "profile")]),
+    }
+    title, choices = sections[section]
+    if section == "work" and RESERVE_UPLOADS_ENABLED:
+        choices.append(("Резервные конспекты", "reserve_uploads:0"))
+    if section == "reports" and ai_enabled():
+        choices.insert(-1, ("ИИ-черновик", "ai_draft"))
+    await show_archive_screen(query.message, title, keyboard(*choices))
 
 
 @router.callback_query(F.data == "helpdesk")
@@ -243,21 +264,27 @@ async def start(message, state: FSMContext, pool):
     if await authorized(message, pool):
         await home(message)
         return
-    status = await pool.fetchval("SELECT status FROM access_requests WHERE telegram_id=$1", message.from_user.id)
-    if status == "pending":
-        await message.answer("Твоя заявка ожидает решения администратора.", reply_markup=keyboard(("О команде", "community:home"), show_home=False))
-    elif status == "approved":
-        await message.answer("Доступ отключён. Обратись к администратору.", reply_markup=keyboard(("О команде", "community:home"), show_home=False))
-    else:
-        hints = {
-            "rejected": "Предыдущая заявка отклонена. Можно подать новую.",
-            "revoked": "Доступ отозван. Чтобы вернуться в CRM, подай новую заявку.",
-        }
-        hint = hints.get(status, "Для доступа к CRM подай заявку.")
-        await message.answer(hint, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="📝 Подать заявку", callback_data="apply"),
-            InlineKeyboardButton(text="О команде и подписке", callback_data="community:home")
-        ]]))
+    await message.answer("Добро пожаловать! Выберите, как хотите пользоваться ботом.",
+                         reply_markup=keyboard(("Я в команде", "nav:request"), ("Я подписчик", "community:home"),
+                                               ("Я из расширенной команды", "community:join"), show_home=False))
+
+
+@router.callback_query(F.message.chat.type == "private", F.data == "nav:request")
+async def navigation_registration(query, state: FSMContext, pool):
+    await query.answer()
+    if await authorized(query, pool):
+        await state.clear()
+        await home(query.message)
+        return
+    status = await pool.fetchval("SELECT status FROM access_requests WHERE telegram_id=$1", query.from_user.id)
+    if status in {"pending", "approved"}:
+        text = ("Заявка в команду ожидает решения администратора." if status == "pending"
+                else "Доступ к CRM отключён. Обратитесь к администратору.")
+        await query.message.answer(text, reply_markup=keyboard(("Я подписчик", "community:home"), show_home=False))
+        return
+    await query.message.answer("Участники команды ведут конспекты встреч и работают с партнёрами.",
+                               reply_markup=keyboard(("Подать заявку в команду", "apply"),
+                                                     ("Я подписчик", "community:home"), show_home=False))
 
 
 @router.callback_query(F.data == "apply")
@@ -426,15 +453,11 @@ async def profile_command(message, pool):
 
 async def show_profile(message, user, role, pool):
     row = await pool.fetchrow("SELECT display_name,stream,team_role FROM employees WHERE telegram_id=$1", user.id)
-    choices = (("📋 Заявки на доступ", "access_requests"), ("👥 Сотрудники", "employees:0"),
-               ("😄 Статистика шутки дня", "joke:stats"), ("Предложения шуток", "eng:jokes"),
-               ("💬 Очередь обратной связи", "fb_queue:pending:0"),
-               ("📊 Сводка за неделю", "weekly_report"), ("📈 Метрики пилота", "pilot_metrics"),
-               ("📥 Импорт партнёров", "partner_import")) if role == "admin" else ()
-    if role in {"admin", "lead"}:
-        choices += (("📤 Выгрузить конспекты", "exports"),)
-    if role == "admin" and ai_enabled():
-        choices += (("✨ ИИ-черновик", "ai_draft"),)
+    choices = (("Люди и доступ", "nav:access"), ("CRM и отчёты", "nav:reports"),
+               ("Контент и обратная связь", "nav:editor")) if role == "admin" else ()
+    if role == "lead":
+        choices += (("Выгрузить конспекты", "exports"), ("Повестка тимлидов", "eng:agenda"))
+    choices += (("Профиль и помощь", "nav:more"),)
     name = row["display_name"] or user.full_name
     await message.answer(f"{name}\nРоль: {row['team_role'] or ROLE_NAMES[role]}\nНаправление: {row['stream'] or '—'}\nСтатус: доступ открыт",
                          reply_markup=keyboard(*choices))
@@ -1353,6 +1376,106 @@ async def partner_action(message, state, pool, partner):
         await show_partner_card(message, pool, partner, user, role)
 
 
+FUNNEL_STAGE = "COALESCE(NULLIF(btrim(p.status), ''), 'Лид')"
+FUNNEL_VISIBLE = "NOT EXISTS (SELECT FROM partner_merges m WHERE m.source_id=p.id)"
+FUNNEL_CAN_EDIT = """
+    e.active AND (e.role='admin' OR p.owner_id=e.telegram_id OR
+        (e.role='lead' AND e.stream NOT IN ('','Другое') AND e.stream=p.stream))
+"""
+
+
+@router.callback_query(F.data == "funnel")
+async def partner_funnel(query, state: FSMContext, pool):
+    await query.answer()
+    if not await authorized(query, pool):
+        return
+    await state.clear()
+    rows = await pool.fetch(f"""
+        SELECT {FUNNEL_STAGE} AS stage, count(*) AS total FROM partners p
+        WHERE {FUNNEL_VISIBLE} GROUP BY 1
+    """)
+    counts = {row["stage"]:row["total"] for row in rows}
+    choices = [(f"{label} · {counts.get(label,0)}", f"funnel_stage:{index}:0")
+               for index,label in enumerate(STATUSES)]
+    choices.append(("Найти или добавить партнёра", "partners"))
+    if RESERVATIONS_ENABLED:
+        choices.append(("Хочу написать", "reserve"))
+    await show_archive_screen(query.message, "Воронка партнёров\nВыберите этап, чтобы открыть карточки.", keyboard(*choices))
+
+
+@router.callback_query(F.data.regexp(r"^funnel_stage:[0-6]:\d{1,6}$"))
+async def funnel_stage(query, pool):
+    await query.answer()
+    if not await authorized(query,pool):
+        return
+    _, index, raw_page = query.data.split(":")
+    page = int(raw_page)
+    stage = STATUSES[int(index)]
+    rows = await pool.fetch(f"""
+        SELECT p.id,p.name FROM partners p WHERE {FUNNEL_STAGE}=$1 AND {FUNNEL_VISIBLE}
+        ORDER BY p.last_contact_at DESC NULLS LAST,p.name,p.id LIMIT 9 OFFSET $2
+    """,stage,page*8)
+    choices=[(row["name"][:46],f"partner_card:{row['id']}") for row in rows[:8]]
+    if page:
+        choices.append(("← Предыдущая",f"funnel_stage:{index}:{page-1}"))
+    if len(rows)>8:
+        choices.append(("Следующая →",f"funnel_stage:{index}:{page+1}"))
+    choices.append(("К этапам воронки","funnel"))
+    await show_archive_screen(query.message,f"Воронка · {stage}"+("\nНет карточек на этой странице." if not rows else ""),
+                              keyboard(*choices))
+
+
+async def can_move_partner(pool,actor,partner_id):
+    return await pool.fetchval(f"""
+        SELECT EXISTS(SELECT FROM partners p CROSS JOIN employees e
+            WHERE p.id=$1 AND e.telegram_id=$2 AND ({FUNNEL_CAN_EDIT}) AND {FUNNEL_VISIBLE})
+    """,partner_id,actor)
+
+
+@router.callback_query(F.data.regexp(r"^funnel_move:\d{1,18}(?::[0-6])?$"))
+async def move_partner(query,pool):
+    await query.answer()
+    if not await authorized(query,pool):
+        return
+    _, raw_id, *stages=query.data.split(":")
+    partner_id=int(raw_id)
+    actor=query.from_user.id
+    if not stages:
+        if not await can_move_partner(pool,actor,partner_id):
+            await query.message.answer("Этап меняет ответственный, тимлид направления или администратор.")
+            return
+        choices=[(stage,f"funnel_move:{partner_id}:{index}") for index,stage in enumerate(STATUSES)]
+        await show_archive_screen(query.message,"Выберите новый этап партнёра.",
+                                  keyboard(*choices,("← К карточке",f"partner_card:{partner_id}")))
+        return
+    stage=STATUSES[int(stages[0])]
+    changed=await pool.fetchval(f"""
+        UPDATE partners p SET status=$3 FROM employees e WHERE p.id=$1 AND e.telegram_id=$2
+          AND ({FUNNEL_CAN_EDIT}) AND {FUNNEL_VISIBLE} RETURNING p.id
+    """,partner_id,actor,stage)
+    await query.message.answer(f"Новый этап: {stage}." if changed else "Карточка недоступна для изменения.",
+                               reply_markup=keyboard(("Открыть карточку",f"partner_card:{partner_id}"),("К воронке","funnel")))
+
+
+@router.callback_query(F.data.regexp(r"^partner_record:\d{1,18}$"))
+async def record_partner_meeting(query,state: FSMContext,pool):
+    await query.answer()
+    if not await authorized(query,pool):
+        return
+    partner_id=int(query.data.split(":")[1])
+    partner=await pool.fetchrow(f"SELECT p.id,p.name,p.stream FROM partners p WHERE p.id=$1 AND {FUNNEL_VISIBLE}",partner_id)
+    if not partner:
+        await query.message.answer("Карточка недоступна. Откройте её заново.",reply_markup=keyboard(("Воронка","funnel")))
+        return
+    if await load_draft(state):
+        await show_archive_screen(query.message,"У вас есть незавершённый конспект.",
+                                  keyboard(("Продолжить черновик","resume_meeting"),("Новая встреча","new_meeting")))
+        return
+    await state.clear()
+    await state.update_data(mode="meeting")
+    await partner_action(query.message,state,pool,partner)
+
+
 @router.callback_query(F.data.regexp(r"^partner_card:[0-9]{1,18}$"))
 async def open_partner_card(query, state: FSMContext, pool):
     await query.answer()
@@ -1442,70 +1565,94 @@ async def confirm_partner_merge(query, state: FSMContext, pool):
     await show_archive_screen(query.message, outcomes[result], keyboard(("🤝 К карточке", f"partner_card:{target}")))
 
 
-async def show_partner_card(message, pool, partner, user_id, role):
+async def show_partner_card(message, pool, partner, user_id, role, view=None):
     partner_id = partner["id"]
     access = (partner_id, user_id, role == "admin")
+    if view == "details":
+        await show_partner_details(message,pool,partner,user_id,role)
+        return
     meetings = await pool.fetch("""
         SELECT id,title,day FROM meetings WHERE partner_id=$1 AND deleted_at IS NULL
           AND (NOT confidential OR author_id=$2 OR $3)
         ORDER BY day DESC,id DESC LIMIT 8
     """, *access)
+    if view == "history":
+        notes = await pool.fetch("""
+            SELECT body FROM notes WHERE partner_id=$1 AND deleted_at IS NULL
+              AND (NOT confidential OR author_id=$2 OR $3) ORDER BY id DESC LIMIT 5
+        """,*access)
+        lines=[partner["name"], "Последние заметки"]
+        lines.extend([f"• {row['body'][:200]}" for row in notes] or ["Пока нет заметок."])
+        choices=[("Добавить заметку",f"note:{partner_id}")]
+        choices.extend((f"{row['day']:%d.%m.%Y} · {row['title'][:37]}",f"pm:{row['id']}:{partner_id}") for row in meetings)
+        if not meetings:
+            lines.append("Встреч пока нет.")
+        choices.append(("← К карточке",f"partner_card:{partner_id}"))
+        await show_archive_screen(message,"\n".join(lines),keyboard(*choices))
+        return
     step = await pool.fetchrow("""
-        SELECT id,next_step,due_on FROM meetings WHERE partner_id=$1 AND deleted_at IS NULL
+        SELECT id,next_step,COALESCE(waiting_until,due_on) AS due_on,waiting_until
+        FROM meetings WHERE partner_id=$1 AND deleted_at IS NULL
           AND (NOT confidential OR author_id=$2 OR $3) AND NULLIF(btrim(next_step), '') IS NOT NULL
           AND completed_at IS NULL
-        ORDER BY due_on NULLS LAST, day DESC, id DESC LIMIT 1
-    """, *access)
-    notes = await pool.fetch("""
-        SELECT body FROM notes WHERE partner_id=$1 AND deleted_at IS NULL
-          AND (NOT confidential OR author_id=$2 OR $3)
-        ORDER BY id DESC LIMIT 5
+        ORDER BY COALESCE(waiting_until,due_on) NULLS LAST, day DESC, id DESC LIMIT 1
     """, *access)
     last_contact = f"{meetings[0]['day']:%d.%m.%Y}" if meetings else "пока нет встреч"
-    lines = [
-        f"🤝 {partner['name']}",
-        f"Статус: {partner['status']} · {partner['stream']}",
-        f"Последний контакт: {last_contact}",
-    ]
+    lines=[partner["name"], f"Этап: {partner['status'] or 'Лид'} · {partner['stream'] or 'Без направления'}",
+           f"Последний контакт: {last_contact}"]
     if partner.get("owner_id"):
-        owner = await pool.fetchrow("SELECT display_name,role,active FROM employees WHERE telegram_id=$1", partner["owner_id"])
-        if owner:
-            name = owner["display_name"] or ROLE_NAMES[owner["role"]]
-            lines.append(f"Ответственный: {name}" + ("" if owner["active"] else " · доступ отозван"))
-    else:
-        lines.append("Ответственный пока не назначен.")
-    username = partner.get("telegram_username")
-    phone = partner.get("phone_number")
-    if username:
-        lines.append(f"Telegram: @{username}")
-    if phone:
-        lines.append(f"Телефон: {phone}")
-    if not username and not phone:
-        lines.append("Контакты пока не указаны.")
-    choices = [("📋 Подготовиться к встрече", f"prep:{partner_id}"), ("✏️ Контакты", f"pc:{partner_id}")]
-    if role == "admin":
-        choices.append(("Объединить с дублем", f"merge_partner:{partner_id}"))
-    if await can_manage_aliases(pool, user_id, partner_id):
-        choices.append(("🏷 Алиасы", f"aliases:{partner_id}"))
-        choices.append(("👤 Ответственный", f"partner_owner:{partner_id}:0"))
+        owner=await pool.fetchval("SELECT display_name FROM employees WHERE telegram_id=$1 AND active",partner["owner_id"])
+        lines.append(f"Ответственный: {owner}" if owner else "Ответственный недоступен.")
+    choices=[("📝 Записать встречу",f"partner_record:{partner_id}"),("Подготовиться",f"prep:{partner_id}"),
+             ("История и заметки",f"partner_view:{partner_id}:history"),("Контакты и настройки",f"partner_view:{partner_id}:details")]
     if step:
-        deadline = step["due_on"]
-        due_text = f"до {deadline:%d.%m.%Y}" if deadline else "без срока"
-        if deadline and deadline < today():
-            due_text += " · просрочено"
-        lines.extend(("", f"🎯 Следующий шаг ({due_text})", step["next_step"][:400]))
-        choices.append(("🎯 Встреча с этим шагом", f"pm:{step['id']}:{partner_id}"))
+        deadline=step["due_on"]
+        due=f" · {deadline:%d.%m.%Y}" if deadline else ""
+        if step["waiting_until"]:
+            due += " · ждём ответа" if deadline>today() else " · пора связаться"
+        elif deadline and deadline<today():
+            due += " · просрочено"
+        lines.extend(("",f"Следующий шаг{due}",step["next_step"][:350]))
+        choices.append(("Встреча со следующим шагом",f"pm:{step['id']}:{partner_id}"))
     else:
-        lines.extend(("", "🎯 Следующий шаг пока не указан."))
-    lines.extend(("", "🗒 Последние заметки"))
-    lines.extend([f"• {row['body'][:200]}" for row in notes] or ["Заметок пока нет."])
-    choices.append(("➕ Добавить заметку", f"note:{partner_id}"))
-    lines.extend(("", "📂 Последние встречи" if meetings else "📂 Встреч пока нет."))
-    choices.extend((f"{row['day']:%d.%m.%Y} · {row['title'][:37]}", f"pm:{row['id']}:{partner_id}")
-                   for row in meetings)
-    choices.append(("← Найти другого партнёра", "partners"))
-    choices.insert(0, ("✉️ Написать партнёру", f"partner_message:{partner_id}"))
-    await show_archive_screen(message, "\n".join(lines), keyboard(*choices))
+        lines.append("Следующий шаг пока не указан.")
+    if await can_move_partner(pool,user_id,partner_id):
+        choices.append(("Изменить этап",f"funnel_move:{partner_id}"))
+    choices.append(("← Воронка","funnel"))
+    await show_archive_screen(message,"\n".join(lines),keyboard(*choices))
+
+
+async def show_partner_details(message,pool,partner,user_id,role):
+    partner_id=partner["id"]
+    lines=[partner["name"]]
+    if username:=partner.get("telegram_username"):
+        lines.append(f"Telegram: @{username}")
+    if phone:=partner.get("phone_number"):
+        lines.append(f"Телефон: {phone}")
+    if len(lines)==1:
+        lines.append("Контакты пока не указаны.")
+    choices=[("Изменить контакты",f"pc:{partner_id}"),("Написать партнёру",f"partner_message:{partner_id}")]
+    if await can_manage_aliases(pool,user_id,partner_id):
+        choices.extend((("Алиасы",f"aliases:{partner_id}"),("Ответственный",f"partner_owner:{partner_id}:0")))
+    if role=="admin":
+        choices.append(("Объединить с дублем",f"merge_partner:{partner_id}"))
+    choices.append(("← К карточке",f"partner_card:{partner_id}"))
+    await show_archive_screen(message,"\n".join(lines),keyboard(*choices))
+
+
+@router.callback_query(F.data.regexp(r"^partner_view:\d{1,18}:(history|details)$"))
+async def partner_card_section(query,pool,state: FSMContext):
+    await query.answer()
+    role=await authorized(query,pool)
+    if not role:
+        return
+    _,raw_id,view=query.data.split(":")
+    partner=await pool.fetchrow(f"SELECT p.* FROM partners p WHERE p.id=$1 AND {FUNNEL_VISIBLE}",int(raw_id))
+    if not partner:
+        await query.message.answer("Карточка недоступна.",reply_markup=keyboard(("Воронка","funnel")))
+        return
+    await state.clear()
+    await show_partner_card(query.message,pool,partner,query.from_user.id,role,view)
 
 
 @router.callback_query(F.data.regexp(r"^prep:[0-9]{1,18}$"))
